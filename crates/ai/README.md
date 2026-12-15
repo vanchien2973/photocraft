@@ -1,0 +1,224 @@
+# `crates/ai` — AI local cho PhotoCraft (fork)
+
+> Đặt file này tại `crates/ai/README.md` trong fork. Dựa trên PhotoCraft 0.24.3 (`storytold/photocraft`, đọc ngày 2026-12-09).
+
+## 1. Mục tiêu
+
+Thêm 3 lệnh AI chạy local, dùng được từ menu, `photocraft-cli` và MCP (Claude Desktop):
+
+| Lệnh | Việc | Backend |
+| --- | --- | --- |
+| `ai.generativeFill` | Xóa vật thể, thay nền, vẽ thêm trong vùng chọn | ComfyUI (inpaint) |
+| `ai.upscale` | Làm nét / tăng độ phân giải 2x, 4x | ComfyUI (upscale model) |
+| `ai.scoreImage` | Chấm điểm thẩm mỹ 1–10, tự chọn biến thể đẹp nhất | ONNX Runtime (CLIP + MLP) |
+
+Không nằm trong phạm vi: panel chat trong app (dùng Claude Desktop), cloud API, bản web/WASM.
+
+## 2. Vị trí trong kiến trúc
+
+PhotoCraft kiểm tra phân lớp bằng `cargo xtask layers` (`xtask/src/layers.rs`). Tách làm **2 crate** để giữ đúng quy tắc:
+
+| Crate | Package | Lớp | Phụ thuộc | Vai trò |
+| --- | --- | --- | --- | --- |
+| `crates/ai` | `photocraft-ai` | L0 độc lập (như `ipp`, `raw`) | Không crate nào trong workspace; `ureq`, `serde_json`, `image`, `ort` | Client ComfyUI, chấm điểm ONNX, chỉ số ảnh. Thuần Rust, không biết gì về document |
+| `crates/engine-ai` | `photocraft-engine-ai` | L5 (cạnh `engine-paint`, `engine-vector`) | `photocraft-engine-core`, `photocraft-ai` | Khai báo `CommandSpec`, đọc layer/selection, tạo layer kết quả |
+
+Lý do tách: `ai` test được độc lập (giả lập HTTP), không kéo `ort` vào engine khi tắt feature; `engine-ai` chỉ là lớp keo mỏng.
+
+Đăng ký cả hai trong `xtask/src/layers.rs`. `engine-ai` phải nằm trong chuỗi `engine-core → engine-ai → engine` giống `engine-paint`.
+
+## 3. Cấu trúc thư mục
+
+```text
+crates/ai/
+  Cargo.toml            # [lints] workspace = true; feature "score" bật ort
+  README.md             # file này
+  src/
+    lib.rs              # pub mod comfy; pub mod score; pub mod config; pub mod error;
+    error.rs            # AiError (thiserror), không panic
+    config.rs           # AiConfig: endpoint, timeout, đường dẫn workflow/model
+    comfy/
+      mod.rs            # ComfyClient
+      workflow.rs       # nạp JSON, thay placeholder {{IMAGE}} {{MASK}} {{PROMPT}} {{SEED}}
+      png.rs            # RGBA <-> PNG, mask grayscale
+    score.rs            # AestheticScorer (ONNX), cfg(feature = "score")
+  workflows/
+    inpaint_api.json    # xuất từ ComfyUI (Export API), có placeholder
+    upscale_api.json
+  tests/it/main.rs      # 1 binary test (quy ước repo)
+
+crates/engine-ai/
+  Cargo.toml
+  src/
+    lib.rs              # pub fn command_tables(); pub fn register(...)
+    install.rs          # TABLES: &[("ai", specs)]
+    cmds.rs             # run_generative_fill, run_upscale, run_score
+  tests/it/main.rs
+```
+
+## 4. Đặc tả lệnh
+
+Quy ước có sẵn: `CommandSpec { id, label, menu, shortcut, params, enabled, run, journal }`, với `run: fn(&mut Session, &Value) -> Result<Value>` (đồng bộ). `params` là mô tả JSON cho người và agent (MCP đọc chuỗi này).
+
+### `ai.generativeFill`
+
+- Menu: `["Edit"]`, nhãn `Generative Fill…`
+- `enabled`: có document, layer hiện tại có pixel, **có vùng chọn**
+- `params`:
+  ```text
+  {"prompt":string="" (rỗng = xóa và lấp theo bối cảnh),
+   "negative":string="",
+   "variants":int=1 (1–4),
+   "seed":int? (bỏ trống = ngẫu nhiên),
+   "expand":px=16 (nới mask để hòa trộn),
+   "autoPick":bool=true (cần ai.scoreImage; chọn bản điểm cao nhất)}
+   → {"layers":[{"id","seed","score"?}], "picked": id}
+  ```
+- Các bước:
+  1. Lấy vùng bao (bounds) của selection, nới thêm `expand` + 64px bối cảnh, cắt ảnh ở vùng đó (đỡ tốn VRAM so với gửi cả ảnh).
+  2. Xuất crop thành PNG RGB và mask thành PNG grayscale (trắng = vẽ lại).
+  3. `ComfyClient::inpaint(...)` cho từng seed.
+  4. Ghép từng kết quả về đúng vị trí, chỉ trong mask (alpha theo mask đã làm mềm), tạo layer mới tên `Generative Fill #n`. Nếu `variants > 1`: gom vào group `Generative Fill`, ẩn tất cả trừ bản được chọn.
+  5. Một bước lịch sử (undo một lần là mất hết các biến thể).
+
+### `ai.upscale`
+
+- Menu: `["Image"]`, nhãn `AI Upscale…`
+- `enabled`: có document có pixel
+- `params`:
+  ```text
+  {"scale":2|4=2, "model":string? (tên file trong models/upscale_models, mặc định theo config),
+   "keepSize":bool=false (true = upscale rồi thu về kích thước cũ để làm nét),
+   "maxSide":px=12000}
+   → {"document": id, "width", "height"}
+  ```
+- Tạo **tài liệu mới** từ ảnh đã gộp (flatten bản sao), không sửa tài liệu gốc. `keepSize: true` thì thay bằng layer mới trong tài liệu hiện tại.
+- Từ chối khi `width*scale` hoặc `height*scale` vượt `maxSide`.
+
+### `ai.scoreImage`
+
+- Không có trong menu (`menu: &[]`), `journal: false` (chỉ đọc)
+- `params`: `{"layer": id? (mặc định ảnh gộp)} → {"score": number (1–10), "model": string}`
+- Dùng nội bộ bởi `ai.generativeFill` khi `autoPick`.
+
+### (Tùy chọn, sau) `ai.analyzeImage`
+
+Chỉ số không cần AI cho Claude: độ nét (phương sai Laplacian), % cháy sáng/mất chi tiết tối, độ sáng/tương phản, lệch màu, góc chân trời, mức nhiễu. `journal: false`.
+
+## 5. Client ComfyUI
+
+`ureq` đã có trong `Cargo.lock` (dùng bởi phần khác của app), nên chọn `ureq` đồng bộ cho khớp `run` đồng bộ, không cần `tokio`.
+
+```rust
+pub struct ComfyClient { base: String, timeout: Duration, client_id: String }
+
+impl ComfyClient {
+    pub fn health(&self) -> Result<(), AiError>;                      // GET /system_stats
+    fn upload(&self, png: &[u8], name: &str) -> Result<String, AiError>; // POST /upload/image (multipart "image")
+    fn queue(&self, workflow: &Value) -> Result<String, AiError>;     // POST /prompt {"prompt", "client_id"} → prompt_id
+    fn wait(&self, prompt_id: &str) -> Result<Vec<ImageRef>, AiError>; // poll GET /history/{id} mỗi 500 ms tới timeout
+    fn download(&self, r: &ImageRef) -> Result<Vec<u8>, AiError>;     // GET /view?filename&subfolder&type
+    pub fn inpaint(&self, img: &[u8], mask: &[u8], p: &InpaintParams) -> Result<Vec<u8>, AiError>;
+    pub fn upscale(&self, img: &[u8], p: &UpscaleParams) -> Result<Vec<u8>, AiError>;
+}
+```
+
+### Workflow mẫu
+
+- Dựng trong ComfyUI, bấm **Export (API)**, lưu vào `workflows/`.
+- Thay giá trị cần điền bằng placeholder dạng chuỗi: `"{{IMAGE}}"`, `"{{MASK}}"`, `"{{PROMPT}}"`, `"{{NEGATIVE}}"`, `"{{SEED}}"`, `"{{UPSCALE_MODEL}}"`, `"{{SCALE}}"`. `workflow.rs` duyệt JSON và thay giá trị (seed và scale đổi sang số).
+- Inpaint: `LoadImage` (ảnh) + `LoadImageMask` (mask, channel red) → model inpaint → `SaveImage`.
+- Upscale: `LoadImage → UpscaleModelLoader → ImageUpscaleWithModel → (ImageScaleBy khi 2x) → SaveImage`.
+- Test bắt buộc: mọi placeholder đều được thay, không còn `{{` trong JSON gửi đi.
+
+## 6. Cấu hình
+
+File `ai.toml` trong thư mục cấu hình của app (cạnh `config.toml`), không viết cứng trong code:
+
+```toml
+[comfy]
+endpoint = "http://127.0.0.1:8188"   # chỉ chấp nhận loopback ở bản đầu
+timeout_secs = 180
+inpaint_workflow = "workflows/inpaint_api.json"
+upscale_workflow = "workflows/upscale_api.json"
+upscale_model = "RealESRGAN_x4plus.pth"
+
+[score]
+enabled = true
+model = "D:/AI/models/aesthetic/aesthetic_clip_l14.onnx"
+device = "cuda"                      # "cpu" nếu không có GPU
+```
+
+Bản đầu: chỉ cho phép endpoint `127.0.0.1` / `localhost` (giữ tinh thần local-first và tránh gửi ảnh ra ngoài do cấu hình nhầm).
+
+## 7. Chấm điểm thẩm mỹ (`score.rs`)
+
+- Model: bộ mã hóa ảnh CLIP ViT-L/14 + đầu MLP (kiểu LAION aesthetic predictor), xuất ONNX thành **một** file (embedding → chuẩn hóa L2 → MLP → điểm). Kiểm tra license model trước khi dùng.
+- Tiền xử lý: resize cạnh ngắn 224, center crop 224×224, chuẩn hóa theo mean/std của CLIP, NCHW float32.
+- Runtime: crate `ort` với execution provider CUDA, fallback CPU. Nạp model một lần (lazy, `OnceLock`).
+- VRAM: khoảng 1–2 GB, chạy song song ComfyUI được trên card 12 GB trở lên; card 8 GB nên đặt `device = "cpu"`.
+- Giới hạn: điểm phản ánh thẩm mỹ chung, **không** phát hiện vết nối inpaint. Chỉ dùng để xếp hạng, người dùng quyết định cuối.
+
+## 8. Đăng ký lệnh (chỗ cần sửa trong code gốc)
+
+Giữ phần sửa code gốc nhỏ nhất có thể để merge upstream ít xung đột:
+
+1. `Cargo.toml` (workspace): thêm `crates/ai`, `crates/engine-ai` vào dependencies nội bộ; `members` đã dùng `crates/*`.
+2. `xtask/src/layers.rs`: khai báo lớp cho `ai` (L0 độc lập) và `engine-ai` (L5), thêm vào chuỗi engine.
+3. `crates/engine/src/install.rs`: thêm `photocraft_engine_ai::command_tables()` vào `crate_tables()` và gọi `photocraft_engine_ai::register(&mut install)`.
+4. `crates/engine/src/install/command_ids.txt`: thêm `ai.generativeFill` sau `edit.contentAwareFill`, `ai.upscale` và `ai.scoreImage` ở vị trí hợp lý trong nhóm Image.
+5. `crates/ui-egui/src/menu_catalog.rs`: thêm mục menu cho `ai.generativeFill` (Edit) và `ai.upscale` (Image) để menu "sống".
+6. `crates/ui-egui/src/menus/parity.rs`: cập nhật dấu headless nếu `cargo xtask parity` yêu cầu (không tự ghi `yes`).
+7. Bản web: bọc `engine-ai` sau feature `ai` (mặc định bật cho desktop, tắt cho `photocraft-web`) vì WASM không gọi được HTTP đồng bộ hay ONNX CUDA.
+
+## 9. Lỗi và giới hạn
+
+- Mọi lỗi trả `Err` có thông điệp dễ hiểu cho agent, không `panic` (quy tắc repo):
+  - ComfyUI không chạy → "Không kết nối được ComfyUI ở http://127.0.0.1:8188. Hãy mở Comfy Desktop."
+  - Thiếu vùng chọn, vượt `maxSide`, timeout, workflow thiếu placeholder, model ONNX không có.
+- Không dùng `unsafe` (workspace đặt `unsafe_code = "forbid"`).
+- `run` đồng bộ: trong app desktop, một lần inpaint 5–30 giây sẽ chặn luồng gọi. Bản đầu chấp nhận (chủ yếu dùng qua MCP). Xem mục 12.
+
+## 10. Kiểm thử
+
+| Test | Ở đâu | Cách làm |
+| --- | --- | --- |
+| Thay placeholder workflow | `crates/ai` | JSON mẫu, kiểm tra không còn `{{`, seed là số |
+| Luồng ComfyClient | `crates/ai` | Server HTTP giả trên 127.0.0.1 (trả prompt_id, history, ảnh PNG cố định) |
+| Tiền xử lý điểm | `crates/ai` | Ảnh 1×1, 4000×3000; kích thước tensor đúng 1×3×224×224 |
+| Generative fill ghép đúng chỗ | `crates/engine-ai` | Session test, mock client trả ảnh màu đỏ, kiểm tra chỉ vùng mask đổi màu, có đúng N layer, undo một lần là sạch |
+| Upscale tạo tài liệu mới | `crates/engine-ai` | Kích thước = gốc × scale; vượt `maxSide` bị từ chối |
+| Lệnh có trong registry | `crates/engine` | `photocraft_engine::find("ai.generativeFill").is_some()` |
+
+Lệnh kiểm tra theo `AGENTS.md`:
+
+```powershell
+cargo test -p photocraft-ai
+cargo test -p photocraft-engine-ai
+cargo clippy -p photocraft-ai -p photocraft-engine-ai --all-targets -- -D warnings
+cargo xtask layers
+```
+
+Để `engine-ai` test được mà không cần ComfyUI thật: định nghĩa trait `AiBackend` trong `crates/ai` (inpaint, upscale, score), `cmds.rs` nhận backend qua session slot hoặc một `OnceLock<Box<dyn AiBackend>>`, test cài backend giả.
+
+## 11. Thứ tự làm
+
+- [ ] Dựng `crates/ai` rỗng, đăng ký layers, `cargo xtask layers` xanh
+- [ ] `config.rs` + `ComfyClient::health`
+- [ ] `workflow.rs` + test placeholder
+- [ ] `ComfyClient::inpaint` + test server giả
+- [ ] `crates/engine-ai` + `ai.generativeFill` (1 biến thể) + đăng ký install/command_ids/menu
+- [ ] Thử qua `photocraft-cli run ... --cmd ai.generativeFill` và qua Claude Desktop
+- [ ] Nhiều biến thể + group layer
+- [ ] `ComfyClient::upscale` + `ai.upscale` (tái sử dụng client)
+- [ ] `score.rs` (ONNX) + `ai.scoreImage`
+- [ ] `autoPick` trong `ai.generativeFill`
+- [ ] Cập nhật mục "Lệnh AI" trong hướng dẫn Project "Sửa ảnh"
+
+## 12. Câu hỏi mở
+
+- **Chạy nền:** MCP của PhotoCraft có cơ chế job/progress (`crates/automation/src/server/progress.rs`, tool `jobs_list`). Cần đọc xem command dài có thể chạy như job không, để không chặn UI và để Claude thấy tiến trình.
+- **Dependency mới:** `AGENTS.md` yêu cầu license của dependency mới phải có trong danh sách chuẩn của dự án. Fork cá nhân thì không bắt buộc, nhưng nếu gửi PR lên upstream thì `ort`/ONNX Runtime cần được duyệt.
+- **Selection → mask:** xác định API lấy mask từ `doc.selection` (đã thấy `content_bounds()` trong `edit_cmds.rs`) và cách đọc giá trị mask theo pixel.
+- **Tạo layer từ pixel:** tìm hàm tạo layer mới từ buffer RGBA mà `edit.contentAwareFill` hoặc `layer.new.layerViaCopy` đang dùng để tái sử dụng, kể cả ghi lịch sử.
+- **Upstream:** nhóm PhotoCraft xếp AI vào khoảng trống G15 và đang chờ quyết định về license model, local hay remote. Mở issue trước khi gửi PR.

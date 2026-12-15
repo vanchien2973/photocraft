@@ -6722,6 +6722,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "photocraft-ai"
+version = "0.24.6"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "toml",
+ "ureq",
+]
+
+[[package]]
 name = "photocraft-algo"
 version = "0.24.6"
 dependencies = [
