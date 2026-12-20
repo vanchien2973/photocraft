@@ -106,3 +106,11 @@ fn workflow_fill_does_not_modify_its_input() {
     let _ = fill(&wf, &all_vars()).expect("fill");
     assert_eq!(wf, sample());
 }
+
+#[test]
+fn config_rejects_userinfo_trick() {
+    for endpoint in ["http://127.0.0.1:80@example.com", "http://localhost@example.com:8188", "http://user@127.0.0.1:8188"] {
+        let err = AiConfig::from_toml(&format!("[comfy]\nendpoint = \"{endpoint}\"\n"));
+        assert!(matches!(err, Err(AiError::Config(_))), "{endpoint}: {err:?}");
+    }
+}

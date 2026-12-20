@@ -62,6 +62,10 @@ impl ComfyConfig {
             .endpoint
             .strip_prefix("http://")
             .ok_or_else(|| AiError::Config(format!("endpoint phải bắt đầu bằng http://: {}", self.endpoint)))?;
+        // `http://127.0.0.1:80@evil.com` reaches evil.com: everything before '@' is user info.
+        if self.endpoint.contains('@') {
+            return Err(AiError::Config(format!("endpoint không được chứa '@': {}", self.endpoint)));
+        }
         let authority = rest.split('/').next().unwrap_or("");
         let host = match authority.strip_prefix('[') {
             Some(v6) => v6.split(']').next().unwrap_or(""),
