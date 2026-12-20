@@ -59,6 +59,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("ml", Class::Layer(4)),
     ("plugins", Class::Layer(4)),
     ("engine-core", Class::Layer(5)),
+    ("engine-ai", Class::Layer(5)),
     ("engine-paint", Class::Layer(5)),
     ("engine-vector", Class::Layer(5)),
     ("engine", Class::Layer(5)),
@@ -81,7 +82,7 @@ pub const TABLE: &[(&str, Class)] = &[
 /// reuses the CPU reference (`compose`) for LUTs and parity tests. The engine's crates form one
 /// chain per leaf crate, from `engine-core` to the top crate `engine` (photocraft#15710).
 pub const INTRA_LAYER_ORDER: &[&[&str]] =
-    &[&["geom", "color", "raster"], &["compose", "gpu"], &["engine-core", "engine-paint", "engine"], &["engine-core", "engine-vector", "engine"]];
+    &[&["geom", "color", "raster"], &["compose", "gpu"], &["engine-core", "engine-paint", "engine"], &["engine-core", "engine-vector", "engine"], &["engine-core", "engine-ai", "engine"]];
 
 fn intra_layer_allowed(from: &str, to: &str) -> bool {
     let (from, to) = (short_name(from), short_name(to));

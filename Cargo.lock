@@ -6885,6 +6885,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "photocraft-engine-ai"
+version = "0.24.6"
+dependencies = [
+ "photocraft-ai",
+]
+
+[[package]]
 name = "photocraft-engine-core"
 version = "0.24.6"
 dependencies = [

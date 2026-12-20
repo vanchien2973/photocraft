@@ -1,0 +1,15 @@
+[package]
+name = "photocraft-engine-ai"
+description = "PhotoCraft's local AI commands: reads the layer and selection, runs an AI backend, adds the result as a layer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+# The AI commands of the engine, built on photocraft-engine-core. Native only: the web build has no
+# local backend to talk to.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+photocraft-ai = { workspace = true }
