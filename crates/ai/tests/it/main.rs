@@ -224,7 +224,7 @@ fn soon() -> Instant {
 #[test]
 fn upload_sends_multipart_into_the_photocraft_subfolder_with_overwrite() {
     let (endpoint, seen) = fake_comfy(Script { prompt: QUEUED, history: vec!["{}"] });
-    client(endpoint).upload(b"PIXELS", "image.png").expect("upload");
+    client(endpoint).upload(b"PIXELS", "image.png", soon()).expect("upload");
     let seen = seen.lock().expect("lock");
     assert!(seen[0].contains(b"name=\"image\"; filename=\"image.png\""));
     assert!(seen[0].contains(b"PIXELS"));
@@ -246,7 +246,7 @@ fn wait_polls_until_the_job_is_done_then_download_fetches_it() {
 fn queue_reports_node_errors_from_a_400() {
     let reply = r#"{"error":{"message":"Prompt outputs failed validation"},"node_errors":{"73":{"errors":[{"details":"big-lama.pt not in list"}]}}}"#;
     let (endpoint, _) = fake_comfy(Script { prompt: (400, reply), history: vec!["{}"] });
-    let err = client(endpoint).queue(&serde_json::json!({})).expect_err("rejected");
+    let err = client(endpoint).queue(&serde_json::json!({}), soon()).expect_err("rejected");
     assert!(matches!(&err, AiError::Rejected(m) if m.contains("big-lama.pt not in list")), "{err:?}");
 }
 
@@ -347,4 +347,26 @@ fn remove_workflow_does_not_depend_on_the_current_directory() {
 
     std::env::set_current_dir(before).expect("chdir back");
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn upload_and_queue_send_nothing_after_the_deadline() {
+    let (endpoint, seen) = fake_comfy(Script { prompt: QUEUED, history: vec!["{}"] });
+    let c = client(endpoint);
+    let past = Instant::now();
+    assert!(matches!(c.upload(b"I", "image.png", past), Err(AiError::Timeout { .. })));
+    assert!(matches!(c.queue(&serde_json::json!({}), past), Err(AiError::Timeout { .. })));
+    assert!(seen.lock().expect("lock").is_empty());
+}
+
+#[test]
+fn upload_and_queue_give_up_on_a_server_that_does_not_answer() {
+    // Bound but never accepting: the connection opens and no reply comes.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let c = client(format!("http://127.0.0.1:{}", listener.local_addr().expect("addr").port()));
+    let short = || Instant::now() + Duration::from_millis(300);
+    let err = c.upload(b"I", "image.png", short()).expect_err("upload");
+    assert!(matches!(err, AiError::Timeout { .. }), "{err:?}");
+    let err = c.queue(&serde_json::json!({}), short()).expect_err("queue");
+    assert!(matches!(err, AiError::Timeout { .. }), "{err:?}");
 }

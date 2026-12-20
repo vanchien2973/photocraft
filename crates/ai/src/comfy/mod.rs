@@ -75,10 +75,10 @@ impl ComfyClient {
     pub fn remove_object(&self, image_png: &[u8], mask_png: &[u8]) -> Result<Vec<u8>, AiError> {
         let deadline = Instant::now() + self.timeout;
         let template = self.remove_template()?;
-        let image = self.upload(image_png, "image.png")?;
-        let mask = self.upload(mask_png, "mask.png")?;
+        let image = self.upload(image_png, "image.png", deadline)?;
+        let mask = self.upload(mask_png, "mask.png", deadline)?;
         let filled = workflow::fill(&template, &[("IMAGE", Var::Text(image)), ("MASK", Var::Text(mask))])?;
-        let prompt_id = self.queue(&filled)?;
+        let prompt_id = self.queue(&filled, deadline)?;
         let results = self.wait(&prompt_id, deadline)?;
         let first = results.first().ok_or_else(|| AiError::Reply("workflow chạy xong nhưng không có ảnh".into()))?;
         self.download(first)
@@ -101,7 +101,7 @@ impl ComfyClient {
     ///
     /// Two jobs uploading the same name at once would read each other's files, so run one at
     /// a time.
-    pub fn upload(&self, png: &[u8], name: &str) -> Result<String, AiError> {
+    pub fn upload(&self, png: &[u8], name: &str, deadline: Instant) -> Result<String, AiError> {
         // The client id holds the start time, so image data cannot plausibly contain it.
         let boundary = format!("----{}", self.client_id);
         let mut body = format!(
@@ -120,6 +120,9 @@ impl ComfyClient {
         let resp = self
             .agent
             .post(&format!("{}/upload/image", self.base))
+            .config()
+            .timeout_global(Some(self.left(deadline)?))
+            .build()
             .header("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
             .send(&body[..])
             .map_err(|e| self.error(e))?;
@@ -132,7 +135,7 @@ impl ComfyClient {
     }
 
     /// `POST /prompt`: queue a filled workflow; returns its prompt id.
-    pub fn queue(&self, workflow: &Value) -> Result<String, AiError> {
+    pub fn queue(&self, workflow: &Value, deadline: Instant) -> Result<String, AiError> {
         let body = serde_json::json!({ "prompt": workflow, "client_id": self.client_id }).to_string();
         let resp = self
             .agent
@@ -140,6 +143,7 @@ impl ComfyClient {
             .config()
             // The 400 body says which node is wrong, so read it instead of failing on the status.
             .http_status_as_error(false)
+            .timeout_global(Some(self.left(deadline)?))
             .build()
             .header("Content-Type", "application/json")
             .send(body.as_str())
@@ -163,18 +167,10 @@ impl ComfyClient {
     /// Poll `GET /history/{id}` every 500 ms until the job has images, fails, or `deadline`
     /// passes.
     pub fn wait(&self, prompt_id: &str, deadline: Instant) -> Result<Vec<ImageRef>, AiError> {
-        let timeout = AiError::Timeout { secs: self.timeout.as_secs() };
         let url = format!("{}/history/{}", self.base, encode(prompt_id));
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(timeout);
-            }
-            let resp = match self.agent.get(&url).config().timeout_global(Some(left)).build().call() {
-                Ok(resp) => resp,
-                Err(ureq::Error::Timeout(_)) => return Err(timeout),
-                Err(e) => return Err(self.error(e)),
-            };
+            let left = self.left(deadline)?;
+            let resp = self.agent.get(&url).config().timeout_global(Some(left)).build().call().map_err(|e| self.error(e))?;
             if let Some(job) = self.json(resp)?.get(prompt_id) {
                 if job["status"]["status_str"] == "error" {
                     return Err(AiError::Failed(failure_messages(job)));
@@ -204,6 +200,13 @@ impl ComfyClient {
         resp.body_mut().with_config().limit(MAX_IMAGE_BYTES).read_to_vec().map_err(|e| self.error(e))
     }
 
+    /// Time left before `deadline`; `Timeout` once it has passed.
+    fn left(&self, deadline: Instant) -> Result<Duration, AiError> {
+        Some(deadline.saturating_duration_since(Instant::now()))
+            .filter(|left| !left.is_zero())
+            .ok_or(AiError::Timeout { secs: self.timeout.as_secs() })
+    }
+
     fn json(&self, mut resp: Response<Body>) -> Result<Value, AiError> {
         let text = resp.body_mut().read_to_string().map_err(|e| self.error(e))?;
         serde_json::from_str(&text).map_err(|e| AiError::Reply(format!("không phải JSON: {e}")))
@@ -212,6 +215,7 @@ impl ComfyClient {
     fn error(&self, e: ureq::Error) -> AiError {
         match e {
             ureq::Error::StatusCode(status) => AiError::Status { endpoint: self.base.clone(), status },
+            ureq::Error::Timeout(_) => AiError::Timeout { secs: self.timeout.as_secs() },
             e => AiError::Unreachable { endpoint: self.base.clone(), reason: e.to_string() },
         }
     }
