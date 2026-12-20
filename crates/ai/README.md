@@ -8,11 +8,21 @@ Thêm 3 lệnh AI chạy local, dùng được từ menu, `photocraft-cli` và M
 
 | Lệnh | Việc | Backend |
 | --- | --- | --- |
-| `ai.generativeFill` | Xóa vật thể, thay nền, vẽ thêm trong vùng chọn | ComfyUI (inpaint) |
-| `ai.upscale` | Làm nét / tăng độ phân giải 2x, 4x | ComfyUI (upscale model) |
-| `ai.scoreImage` | Chấm điểm thẩm mỹ 1–10, tự chọn biến thể đẹp nhất | ONNX Runtime (CLIP + MLP) |
+| `ai.generativeFill` | Xóa vật thể, thay nền, vẽ thêm trong vùng chọn | ComfyUI: LaMa (xóa vật thể) hoặc SD 1.5 inpaint (vẽ theo prompt) |
+| `ai.upscale` | Làm nét / tăng độ phân giải 2x, 4x | ComfyUI (Real-ESRGAN) |
+| `ai.scoreImage` | Chấm điểm thẩm mỹ 1–10, tự chọn biến thể đẹp nhất | ONNX Runtime (CLIP + MLP), DirectML hoặc CPU |
 
 Không nằm trong phạm vi: panel chat trong app (dùng Claude Desktop), cloud API, bản web/WASM.
+
+### Phần cứng mục tiêu
+
+Laptop Lenovo, Intel Core Ultra với **GPU Intel tích hợp** (mã thiết bị `7D45`), 32 GB RAM dùng chung, Windows 11, **không có GPU NVIDIA**. Hệ quả cho thiết kế:
+
+- ComfyUI chạy trên PyTorch **XPU** (cài thủ công), không dùng CUDA.
+- Ưu tiên model nhẹ: **LaMa** cho xóa vật thể (vài giây), **SD 1.5 inpaint** cho vẽ thêm ở 512–768 px, **Real-ESRGAN** cho upscale. Không dùng Flux, SDXL chỉ khi chấp nhận chờ vài phút.
+- ONNX Runtime dùng execution provider **DirectML** (chạy trên GPU Intel qua DirectX 12), dự phòng CPU. Không dùng CUDA.
+- Timeout mặc định dài hơn (300 giây) vì GPU tích hợp chậm.
+- Thiết kế không gắn với phần cứng: đổi sang máy RTX hoặc GPU thuê chỉ cần sửa `ai.toml`.
 
 ## 2. Vị trí trong kiến trúc
 
@@ -43,7 +53,8 @@ crates/ai/
       png.rs            # RGBA <-> PNG, mask grayscale
     score.rs            # AestheticScorer (ONNX), cfg(feature = "score")
   workflows/
-    inpaint_api.json    # xuất từ ComfyUI (Export API), có placeholder
+    remove_lama_api.json    # xuất từ ComfyUI (Export API), có placeholder
+    inpaint_sd15_api.json
     upscale_api.json
   tests/it/main.rs      # 1 binary test (quy ước repo)
 
@@ -67,6 +78,7 @@ Quy ước có sẵn: `CommandSpec { id, label, menu, shortcut, params, enabled,
 - `params`:
   ```text
   {"prompt":string="" (rỗng = xóa và lấp theo bối cảnh),
+   "engine":"auto|lama|diffusion"="auto" (auto: prompt rỗng → LaMa, có prompt → SD 1.5),
    "negative":string="",
    "variants":int=1 (1–4),
    "seed":int? (bỏ trống = ngẫu nhiên),
@@ -77,7 +89,7 @@ Quy ước có sẵn: `CommandSpec { id, label, menu, shortcut, params, enabled,
 - Các bước:
   1. Lấy vùng bao (bounds) của selection, nới thêm `expand` + 64px bối cảnh, cắt ảnh ở vùng đó (đỡ tốn VRAM so với gửi cả ảnh).
   2. Xuất crop thành PNG RGB và mask thành PNG grayscale (trắng = vẽ lại).
-  3. `ComfyClient::inpaint(...)` cho từng seed.
+  3. `ComfyClient::inpaint(...)` cho từng seed. LaMa cho kết quả xác định (không theo seed), nên với `engine = lama` luôn chỉ tạo 1 biến thể.
   4. Ghép từng kết quả về đúng vị trí, chỉ trong mask (alpha theo mask đã làm mềm), tạo layer mới tên `Generative Fill #n`. Nếu `variants > 1`: gom vào group `Generative Fill`, ẩn tất cả trừ bản được chọn.
   5. Một bước lịch sử (undo một lần là mất hết các biến thể).
 
@@ -127,7 +139,8 @@ impl ComfyClient {
 
 - Dựng trong ComfyUI, bấm **Export (API)**, lưu vào `workflows/`.
 - Thay giá trị cần điền bằng placeholder dạng chuỗi: `"{{IMAGE}}"`, `"{{MASK}}"`, `"{{PROMPT}}"`, `"{{NEGATIVE}}"`, `"{{SEED}}"`, `"{{UPSCALE_MODEL}}"`, `"{{SCALE}}"`. `workflow.rs` duyệt JSON và thay giá trị (seed và scale đổi sang số).
-- Inpaint: `LoadImage` (ảnh) + `LoadImageMask` (mask, channel red) → model inpaint → `SaveImage`.
+- Xóa vật thể (LaMa): cần node pack `comfyui-inpaint-nodes` (GPL-3.0) và file `big-lama.pt` trong `models/inpaint`. Luồng: `LoadImage` + `LoadImageMask` (channel red) → `Load Inpaint Model` → `Inpaint (using Model)` → `SaveImage`. Không có `{{PROMPT}}`, `{{SEED}}`.
+- Vẽ thêm (SD 1.5): `LoadImage` + `LoadImageMask` → checkpoint SD 1.5 inpaint → `VAEEncodeForInpaint` → `KSampler` → `VAEDecode` → `SaveImage`. Giữ ảnh gửi đi ở cạnh dài khoảng 768 px (crop quanh vùng chọn ở bước 1 giúp việc này).
 - Upscale: `LoadImage → UpscaleModelLoader → ImageUpscaleWithModel → (ImageScaleBy khi 2x) → SaveImage`.
 - Test bắt buộc: mọi placeholder đều được thay, không còn `{{` trong JSON gửi đi.
 
@@ -137,26 +150,30 @@ File `ai.toml` trong thư mục cấu hình của app (cạnh `config.toml`), kh
 
 ```toml
 [comfy]
-endpoint = "http://127.0.0.1:8188"   # chỉ chấp nhận loopback ở bản đầu
-timeout_secs = 180
-inpaint_workflow = "workflows/inpaint_api.json"
+endpoint = "http://127.0.0.1:8188"
+allow_remote = false                 # true mới cho phép endpoint ngoài loopback (GPU thuê)
+timeout_secs = 300                   # GPU tích hợp chậm
+remove_workflow = "workflows/remove_lama_api.json"
+inpaint_workflow = "workflows/inpaint_sd15_api.json"
 upscale_workflow = "workflows/upscale_api.json"
 upscale_model = "RealESRGAN_x4plus.pth"
+max_work_side = 768                  # cạnh dài tối đa ảnh gửi cho SD 1.5
 
 [score]
 enabled = true
-model = "D:/AI/models/aesthetic/aesthetic_clip_l14.onnx"
-device = "cuda"                      # "cpu" nếu không có GPU
+model = "C:/AI/models/aesthetic/aesthetic_clip_l14.onnx"
+device = "directml"                  # "directml" (GPU Intel qua DirectX 12) | "cpu" | "cuda" (máy NVIDIA)
 ```
 
-Bản đầu: chỉ cho phép endpoint `127.0.0.1` / `localhost` (giữ tinh thần local-first và tránh gửi ảnh ra ngoài do cấu hình nhầm).
+Mặc định chỉ chấp nhận endpoint `127.0.0.1` / `localhost` để giữ local-first và tránh gửi ảnh ra ngoài do cấu hình nhầm. Muốn dùng GPU thuê thì phải bật `allow_remote = true` một cách có chủ ý, và khi đó lệnh trả về thêm cảnh báo `"remote": true`.
 
 ## 7. Chấm điểm thẩm mỹ (`score.rs`)
 
 - Model: bộ mã hóa ảnh CLIP ViT-L/14 + đầu MLP (kiểu LAION aesthetic predictor), xuất ONNX thành **một** file (embedding → chuẩn hóa L2 → MLP → điểm). Kiểm tra license model trước khi dùng.
 - Tiền xử lý: resize cạnh ngắn 224, center crop 224×224, chuẩn hóa theo mean/std của CLIP, NCHW float32.
-- Runtime: crate `ort` với execution provider CUDA, fallback CPU. Nạp model một lần (lazy, `OnceLock`).
-- VRAM: khoảng 1–2 GB, chạy song song ComfyUI được trên card 12 GB trở lên; card 8 GB nên đặt `device = "cpu"`.
+- Runtime: crate `ort` với execution provider **DirectML** trên Windows (chạy được trên GPU Intel tích hợp), fallback CPU; `cuda` chỉ là tùy chọn cho máy NVIDIA. Nạp model một lần (lazy, `OnceLock`).
+- Bộ nhớ: khoảng 1–2 GB trong RAM dùng chung. Trên máy này, chấm 4 biến thể chỉ tốn vài giây, kể cả chạy CPU.
+- Không chạy chấm điểm cùng lúc với một job ComfyUI: GPU tích hợp chỉ có một, chạy song song sẽ làm cả hai chậm đi.
 - Giới hạn: điểm phản ánh thẩm mỹ chung, **không** phát hiện vết nối inpaint. Chỉ dùng để xếp hạng, người dùng quyết định cuối.
 
 ## 8. Đăng ký lệnh (chỗ cần sửa trong code gốc)
@@ -206,8 +223,10 @@ cargo xtask layers
 - [ ] Dựng `crates/ai` rỗng, đăng ký layers, `cargo xtask layers` xanh
 - [ ] `config.rs` + `ComfyClient::health`
 - [ ] `workflow.rs` + test placeholder
+- [ ] Cài ComfyUI với PyTorch XPU, `torch.xpu.is_available()` in `True`, chạy tay workflow LaMa
 - [ ] `ComfyClient::inpaint` + test server giả
-- [ ] `crates/engine-ai` + `ai.generativeFill` (1 biến thể) + đăng ký install/command_ids/menu
+- [ ] `crates/engine-ai` + `ai.generativeFill` với `engine = lama` (xóa vật thể) + đăng ký install/command_ids/menu
+- [ ] Thêm `engine = diffusion` (SD 1.5) cho thay nền / vẽ thêm
 - [ ] Thử qua `photocraft-cli run ... --cmd ai.generativeFill` và qua Claude Desktop
 - [ ] Nhiều biến thể + group layer
 - [ ] `ComfyClient::upscale` + `ai.upscale` (tái sử dụng client)
