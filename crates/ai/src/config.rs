@@ -1,5 +1,6 @@
 //! `ai.toml`: where ComfyUI is and which workflows and models to use.
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -20,8 +21,9 @@ pub struct ComfyConfig {
     pub timeout_secs: u64,
     /// Inpaint workflow (ComfyUI "Export (API)" JSON).
     pub inpaint_workflow: String,
-    /// Object-removal (LaMa) workflow.
-    pub remove_workflow: String,
+    /// Object-removal (LaMa) workflow file; `None` uses the built-in one. A relative path is
+    /// read from the folder of `ai.toml`.
+    pub remove_workflow: Option<String>,
     /// Upscale workflow (ComfyUI "Export (API)" JSON).
     pub upscale_workflow: String,
     /// Default upscale model file name.
@@ -36,7 +38,7 @@ impl Default for ComfyConfig {
             max_work_side: 768,
             timeout_secs: 300,
             inpaint_workflow: "workflows/inpaint_sd15_api.json".into(),
-            remove_workflow: "workflows/remove_lama_api.json".into(),
+            remove_workflow: None,
             upscale_workflow: "workflows/upscale_api.json".into(),
             upscale_model: "RealESRGAN_x4plus.pth".into(),
         }
@@ -48,9 +50,23 @@ impl Default for ComfyConfig {
 #[serde(default)]
 pub struct AiConfig {
     pub comfy: ComfyConfig,
+    /// Folder of the `ai.toml` this was loaded from; relative paths in it start here.
+    #[serde(skip)]
+    pub config_dir: Option<PathBuf>,
 }
 
 impl AiConfig {
+    /// Read and parse an `ai.toml` file, remembering its folder.
+    pub fn load(path: &Path) -> Result<Self, AiError> {
+        let fail = |e: std::io::Error| AiError::Config(format!("không đọc được {}: {e}", path.display()));
+        // Absolute, so a later change of the current directory does not move relative paths.
+        let path = std::path::absolute(path).map_err(fail)?;
+        let text = std::fs::read_to_string(&path).map_err(fail)?;
+        let mut cfg = Self::from_toml(&text)?;
+        cfg.config_dir = path.parent().map(Path::to_path_buf);
+        Ok(cfg)
+    }
+
     /// Parse `ai.toml` text; missing keys take their defaults.
     pub fn from_toml(text: &str) -> Result<Self, AiError> {
         let cfg: Self = toml::from_str(text).map_err(|e| AiError::Config(e.to_string()))?;

@@ -11,9 +11,11 @@ use ureq::http::Response;
 use ureq::{Agent, Body};
 
 use crate::AiError;
-use crate::config::ComfyConfig;
+use crate::config::AiConfig;
 use workflow::Var;
 
+/// The LaMa workflow used when `ai.toml` names none.
+const REMOVE_WORKFLOW: &str = include_str!("../../workflows/remove_lama_api.json");
 /// Time between two `/history` polls.
 const POLL: Duration = Duration::from_millis(500);
 /// Largest image ComfyUI may send back.
@@ -35,12 +37,14 @@ pub struct ComfyClient {
     timeout: Duration,
     client_id: String,
     uploads: AtomicU64,
-    remove_workflow: PathBuf,
+    /// `None`: the built-in workflow.
+    remove_workflow: Option<PathBuf>,
 }
 
 impl ComfyClient {
     /// Build a client from the config; fails if the endpoint is not loopback.
-    pub fn new(cfg: &ComfyConfig) -> Result<Self, AiError> {
+    pub fn new(config: &AiConfig) -> Result<Self, AiError> {
+        let cfg = &config.comfy;
         cfg.validate()?;
         let agent: Agent = Agent::config_builder()
             .timeout_global(Some(cfg.timeout()))
@@ -53,7 +57,11 @@ impl ComfyClient {
             timeout: cfg.timeout(),
             client_id: format!("photocraft-{:x}-{nanos:x}", std::process::id()),
             uploads: AtomicU64::new(0),
-            remove_workflow: PathBuf::from(&cfg.remove_workflow),
+            // `join` keeps an absolute path as it is.
+            remove_workflow: cfg.remove_workflow.as_ref().map(|file| match &config.config_dir {
+                Some(dir) => dir.join(file),
+                None => PathBuf::from(file),
+            }),
         })
     }
 
@@ -65,14 +73,9 @@ impl ComfyClient {
 
     /// Remove what `mask_png` marks white from `image_png` with the `remove_workflow` (LaMa);
     /// returns the resulting PNG. The whole run shares one `timeout_secs` deadline.
-    ///
-    /// A relative `remove_workflow` path is read from the current directory.
     pub fn remove_object(&self, image_png: &[u8], mask_png: &[u8]) -> Result<Vec<u8>, AiError> {
         let deadline = Instant::now() + self.timeout;
-        let path = self.remove_workflow.display();
-        let text = std::fs::read_to_string(&self.remove_workflow)
-            .map_err(|e| AiError::Workflow(format!("không đọc được {path}: {e}")))?;
-        let template: Value = serde_json::from_str(&text).map_err(|e| AiError::Workflow(format!("{path} không phải JSON: {e}")))?;
+        let template = self.remove_template()?;
         let image = self.upload(image_png)?;
         let mask = self.upload(mask_png)?;
         let filled = workflow::fill(&template, &[("IMAGE", Var::Text(image)), ("MASK", Var::Text(mask))])?;
@@ -80,6 +83,18 @@ impl ComfyClient {
         let results = self.wait(&prompt_id, deadline)?;
         let first = results.first().ok_or_else(|| AiError::Reply("workflow chạy xong nhưng không có ảnh".into()))?;
         self.download(first)
+    }
+
+    fn remove_template(&self) -> Result<Value, AiError> {
+        let (name, text) = match &self.remove_workflow {
+            Some(path) => {
+                let name = path.display().to_string();
+                let text = std::fs::read_to_string(path).map_err(|e| AiError::Workflow(format!("không đọc được {name}: {e}")))?;
+                (name, text.into())
+            }
+            None => ("workflow LaMa có sẵn".to_string(), std::borrow::Cow::from(REMOVE_WORKFLOW)),
+        };
+        serde_json::from_str(&text).map_err(|e| AiError::Workflow(format!("{name} không phải JSON: {e}")))
     }
 
     /// `POST /upload/image`: store a PNG under a name no other call uses; returns the name

@@ -24,9 +24,9 @@ fn serve_once(response: &'static str) -> String {
 }
 
 fn client(endpoint: String) -> ComfyClient {
-    let mut cfg = AiConfig::default().comfy;
-    cfg.endpoint = endpoint;
-    cfg.timeout_secs = 5;
+    let mut cfg = AiConfig::default();
+    cfg.comfy.endpoint = endpoint;
+    cfg.comfy.timeout_secs = 5;
     ComfyClient::new(&cfg).expect("client")
 }
 
@@ -130,7 +130,7 @@ fn config_allows_remote_endpoint_only_when_asked() {
 #[test]
 fn config_reads_the_workflow_and_size_keys() {
     let cfg = AiConfig::from_toml("[comfy]\nremove_workflow = \"r.json\"\nmax_work_side = 512\n").expect("parse");
-    assert_eq!(cfg.comfy.remove_workflow, "r.json");
+    assert_eq!(cfg.comfy.remove_workflow.as_deref(), Some("r.json"));
     assert_eq!(cfg.comfy.max_work_side, 512);
     assert!(!cfg.comfy.allow_remote);
 }
@@ -286,17 +286,17 @@ fn remove_object_runs_upload_prompt_history_and_view() {
 #[test]
 fn remove_object_stops_at_the_configured_timeout() {
     let (endpoint, _) = fake_comfy(Script { prompt: QUEUED, history: vec!["{}"] });
-    let mut cfg = AiConfig::default().comfy;
-    cfg.endpoint = endpoint;
-    cfg.timeout_secs = 1;
+    let mut cfg = AiConfig::default();
+    cfg.comfy.endpoint = endpoint;
+    cfg.comfy.timeout_secs = 1;
     let err = ComfyClient::new(&cfg).expect("client").remove_object(b"I", b"M").expect_err("deadline");
     assert!(matches!(err, AiError::Timeout { secs: 1 }), "{err:?}");
 }
 
 #[test]
 fn remove_object_names_a_missing_workflow_file() {
-    let mut cfg = AiConfig::default().comfy;
-    cfg.remove_workflow = "workflows/no-such-file.json".into();
+    let mut cfg = AiConfig::default();
+    cfg.comfy.remove_workflow = Some("workflows/no-such-file.json".into());
     let err = ComfyClient::new(&cfg).expect("client").remove_object(b"I", b"M").expect_err("no file");
     assert!(matches!(&err, AiError::Workflow(m) if m.contains("no-such-file")), "{err:?}");
 }
@@ -306,9 +306,9 @@ fn remove_object_names_a_missing_workflow_file() {
 #[test]
 #[ignore = "needs a real ComfyUI"]
 fn live_comfy_removes_the_masked_object() {
-    let mut cfg = AiConfig::default().comfy;
+    let mut cfg = AiConfig::default();
     if let Ok(endpoint) = std::env::var("PHOTOCRAFT_COMFY_ENDPOINT") {
-        cfg.endpoint = endpoint;
+        cfg.comfy.endpoint = endpoint;
     }
     let image = include_bytes!("../fixtures/remove_image.png");
     let out = ComfyClient::new(&cfg)
@@ -319,4 +319,34 @@ fn live_comfy_removes_the_masked_object() {
     assert_eq!(out.get(..8), image.get(..8));
     assert_eq!(out.get(16..24), image.get(16..24));
     assert_ne!(out, image);
+}
+
+/// The only test that changes the current directory: no other test reads relative paths.
+#[test]
+fn remove_workflow_does_not_depend_on_the_current_directory() {
+    let root = std::env::temp_dir().join(format!("photocraft-ai-test-{}", std::process::id()));
+    let (config, elsewhere) = (root.join("config"), root.join("elsewhere"));
+    std::fs::create_dir_all(config.join("wf")).expect("dirs");
+    std::fs::create_dir_all(&elsewhere).expect("dirs");
+    std::fs::write(config.join("wf/mine.json"), r#"{"900":{"inputs":{"a":"{{IMAGE}}","b":"{{MASK}}"}}}"#).expect("workflow");
+    let before = std::env::current_dir().expect("cwd");
+    std::env::set_current_dir(&elsewhere).expect("chdir");
+
+    // The node ids of the workflow that reached the server.
+    let queued_nodes = |toml: &str| {
+        let (endpoint, seen) = fake_comfy(Script { prompt: QUEUED, history: vec![DONE] });
+        std::fs::write(config.join("ai.toml"), format!("[comfy]\nendpoint = \"{endpoint}\"\n{toml}")).expect("ai.toml");
+        let cfg = AiConfig::load(&config.join("ai.toml")).expect("load");
+        assert_eq!(cfg.config_dir.as_deref(), Some(config.as_path()));
+        ComfyClient::new(&cfg).expect("client").remove_object(b"I", b"M").expect("remove");
+        let seen = seen.lock().expect("lock");
+        let prompt = seen.iter().find(|r| r.line.starts_with("POST /prompt ")).expect("queued");
+        let body: serde_json::Value = serde_json::from_slice(&prompt.body).expect("json");
+        body["prompt"].as_object().expect("nodes").keys().cloned().collect::<Vec<_>>()
+    };
+    assert!(queued_nodes("").contains(&"72".to_string()), "built-in workflow");
+    assert_eq!(queued_nodes("remove_workflow = \"wf/mine.json\"\n"), ["900"], "file next to ai.toml");
+
+    std::env::set_current_dir(before).expect("chdir back");
+    let _ = std::fs::remove_dir_all(root);
 }
