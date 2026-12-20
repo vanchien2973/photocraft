@@ -4,7 +4,7 @@
 #[derive(Debug, thiserror::Error)]
 pub enum AiError {
     /// ComfyUI did not answer.
-    #[error("Không kết nối được ComfyUI ở {endpoint}. Hãy mở Comfy Desktop. ({reason})")]
+    #[error("Không kết nối được ComfyUI ở {endpoint}. Hãy chạy ComfyUI (start-comfyui.bat). ({reason})")]
     Unreachable { endpoint: String, reason: String },
     /// ComfyUI answered with an error status.
     #[error("ComfyUI trả về lỗi HTTP {status} ở {endpoint}")]
