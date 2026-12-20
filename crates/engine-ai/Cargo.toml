@@ -13,3 +13,11 @@ workspace = true
 # local backend to talk to.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 photocraft-ai = { workspace = true }
+photocraft-algo = { workspace = true }
+photocraft-color = { workspace = true }
+photocraft-doc = { workspace = true }
+photocraft-engine-core = { workspace = true }
+photocraft-geom = { workspace = true }
+photocraft-raster = { workspace = true }
+png = "0.18"
+serde_json = { workspace = true }

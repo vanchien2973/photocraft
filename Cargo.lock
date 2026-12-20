@@ -6889,6 +6889,14 @@ name = "photocraft-engine-ai"
 version = "0.24.6"
 dependencies = [
  "photocraft-ai",
+ "photocraft-algo",
+ "photocraft-color",
+ "photocraft-doc",
+ "photocraft-engine-core",
+ "photocraft-geom",
+ "photocraft-raster",
+ "png 0.18.1",
+ "serde_json",
 ]
 
 [[package]]
