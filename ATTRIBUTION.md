@@ -120,6 +120,7 @@ Files copied into `corpus/` by hand (tiff, exr, raw) must be MIT, BSD or CC0.
 
 | Path | Title | Author | Source | License |
 |---|---|---|---|---|
+| `crates/ai/tests/fixtures/remove_image.png`, `remove_mask.png` | 64 × 64 object-removal sample: a colour gradient with a red square, and a grayscale mask over the square, for the opt-in live ComfyUI test | PhotoCraft contributors | Original synthetic pixels written from constants by a script | MIT OR Apache-2.0 |
 | `crates/engine/tests/fixtures/atn/v12-commands.atn` | Independently encoded ATN version-12 parser fixture (Gaussian Blur, Levels, Select All, Make Layer; 404 bytes, sha256 `451958b686da9aab45e65ae902c86333b7149d72021c21904e3aae8e39eb77cb`), copied from the PSD crate's fixtures, which now live in craft-libs' `craft-psd` | PhotoCraft contributors (@yoriswind) | Original synthetic test data | MIT OR Apache-2.0 |
 
 ## Embedded-vector editor source

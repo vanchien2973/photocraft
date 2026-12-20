@@ -267,3 +267,56 @@ fn wait_gives_up_at_the_deadline() {
     let err = client(endpoint).wait("job-1", Instant::now() + Duration::from_millis(700)).expect_err("deadline");
     assert!(matches!(err, AiError::Timeout { .. }), "{err:?}");
 }
+
+#[test]
+fn remove_object_runs_upload_prompt_history_and_view() {
+    let (endpoint, seen) = fake_comfy(Script { prompt: QUEUED, history: vec!["{}", DONE] });
+    assert_eq!(client(endpoint).remove_object(b"IMAGE-BYTES", b"MASK-BYTES").expect("remove"), RESULT);
+
+    let seen = seen.lock().expect("lock");
+    let routes: Vec<_> = seen.iter().map(|r| r.line.split(['?', ' ']).nth(1).unwrap_or("")).collect();
+    assert_eq!(routes, ["/upload/image", "/upload/image", "/prompt", "/history/job-1", "/history/job-1", "/view"]);
+    assert!(seen[0].contains(b"IMAGE-BYTES") && seen[1].contains(b"MASK-BYTES"));
+    let prompt: serde_json::Value = serde_json::from_slice(&seen[2].body).expect("json");
+    assert_eq!(prompt["prompt"]["72"]["inputs"]["image"], "stored-1.png");
+    assert_eq!(prompt["prompt"]["75"]["inputs"]["image"], "stored-2.png");
+    assert!(!prompt.to_string().contains("{{"));
+}
+
+#[test]
+fn remove_object_stops_at_the_configured_timeout() {
+    let (endpoint, _) = fake_comfy(Script { prompt: QUEUED, history: vec!["{}"] });
+    let mut cfg = AiConfig::default().comfy;
+    cfg.endpoint = endpoint;
+    cfg.timeout_secs = 1;
+    let err = ComfyClient::new(&cfg).expect("client").remove_object(b"I", b"M").expect_err("deadline");
+    assert!(matches!(err, AiError::Timeout { secs: 1 }), "{err:?}");
+}
+
+#[test]
+fn remove_object_names_a_missing_workflow_file() {
+    let mut cfg = AiConfig::default().comfy;
+    cfg.remove_workflow = "workflows/no-such-file.json".into();
+    let err = ComfyClient::new(&cfg).expect("client").remove_object(b"I", b"M").expect_err("no file");
+    assert!(matches!(&err, AiError::Workflow(m) if m.contains("no-such-file")), "{err:?}");
+}
+
+/// Needs a running ComfyUI with `comfyui-inpaint-nodes` and `big-lama.pt`:
+/// `cargo test -p photocraft-ai -- --ignored`, `PHOTOCRAFT_COMFY_ENDPOINT` to override the URL.
+#[test]
+#[ignore = "needs a real ComfyUI"]
+fn live_comfy_removes_the_masked_object() {
+    let mut cfg = AiConfig::default().comfy;
+    if let Ok(endpoint) = std::env::var("PHOTOCRAFT_COMFY_ENDPOINT") {
+        cfg.endpoint = endpoint;
+    }
+    let image = include_bytes!("../fixtures/remove_image.png");
+    let out = ComfyClient::new(&cfg)
+        .expect("client")
+        .remove_object(image, include_bytes!("../fixtures/remove_mask.png"))
+        .expect("remove");
+    // PNG signature, then the same width and height as the input.
+    assert_eq!(out.get(..8), image.get(..8));
+    assert_eq!(out.get(16..24), image.get(16..24));
+    assert_ne!(out, image);
+}

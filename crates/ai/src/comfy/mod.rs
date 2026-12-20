@@ -2,6 +2,7 @@
 
 pub mod workflow;
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -11,6 +12,7 @@ use ureq::{Agent, Body};
 
 use crate::AiError;
 use crate::config::ComfyConfig;
+use workflow::Var;
 
 /// Time between two `/history` polls.
 const POLL: Duration = Duration::from_millis(500);
@@ -33,6 +35,7 @@ pub struct ComfyClient {
     timeout: Duration,
     client_id: String,
     uploads: AtomicU64,
+    remove_workflow: PathBuf,
 }
 
 impl ComfyClient {
@@ -50,6 +53,7 @@ impl ComfyClient {
             timeout: cfg.timeout(),
             client_id: format!("photocraft-{:x}-{nanos:x}", std::process::id()),
             uploads: AtomicU64::new(0),
+            remove_workflow: PathBuf::from(&cfg.remove_workflow),
         })
     }
 
@@ -57,6 +61,25 @@ impl ComfyClient {
     pub fn health(&self) -> Result<(), AiError> {
         let url = format!("{}/system_stats", self.base);
         self.agent.get(&url).call().map(|_| ()).map_err(|e| self.error(e))
+    }
+
+    /// Remove what `mask_png` marks white from `image_png` with the `remove_workflow` (LaMa);
+    /// returns the resulting PNG. The whole run shares one `timeout_secs` deadline.
+    ///
+    /// A relative `remove_workflow` path is read from the current directory.
+    pub fn remove_object(&self, image_png: &[u8], mask_png: &[u8]) -> Result<Vec<u8>, AiError> {
+        let deadline = Instant::now() + self.timeout;
+        let path = self.remove_workflow.display();
+        let text = std::fs::read_to_string(&self.remove_workflow)
+            .map_err(|e| AiError::Workflow(format!("không đọc được {path}: {e}")))?;
+        let template: Value = serde_json::from_str(&text).map_err(|e| AiError::Workflow(format!("{path} không phải JSON: {e}")))?;
+        let image = self.upload(image_png)?;
+        let mask = self.upload(mask_png)?;
+        let filled = workflow::fill(&template, &[("IMAGE", Var::Text(image)), ("MASK", Var::Text(mask))])?;
+        let prompt_id = self.queue(&filled)?;
+        let results = self.wait(&prompt_id, deadline)?;
+        let first = results.first().ok_or_else(|| AiError::Reply("workflow chạy xong nhưng không có ảnh".into()))?;
+        self.download(first)
     }
 
     /// `POST /upload/image`: store a PNG under a name no other call uses; returns the name
