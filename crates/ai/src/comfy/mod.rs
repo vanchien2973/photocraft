@@ -3,7 +3,6 @@
 pub mod workflow;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -16,6 +15,8 @@ use workflow::Var;
 
 /// The LaMa workflow used when `ai.toml` names none.
 const REMOVE_WORKFLOW: &str = include_str!("../../workflows/remove_lama_api.json");
+/// ComfyUI input subfolder for uploads, so they stay apart from the user's own inputs.
+const UPLOAD_FOLDER: &str = "photocraft";
 /// Time between two `/history` polls.
 const POLL: Duration = Duration::from_millis(500);
 /// Largest image ComfyUI may send back.
@@ -36,7 +37,6 @@ pub struct ComfyClient {
     agent: Agent,
     timeout: Duration,
     client_id: String,
-    uploads: AtomicU64,
     /// `None`: the built-in workflow.
     remove_workflow: Option<PathBuf>,
 }
@@ -56,7 +56,6 @@ impl ComfyClient {
             agent,
             timeout: cfg.timeout(),
             client_id: format!("photocraft-{:x}-{nanos:x}", std::process::id()),
-            uploads: AtomicU64::new(0),
             // `join` keeps an absolute path as it is.
             remove_workflow: cfg.remove_workflow.as_ref().map(|file| match &config.config_dir {
                 Some(dir) => dir.join(file),
@@ -76,8 +75,8 @@ impl ComfyClient {
     pub fn remove_object(&self, image_png: &[u8], mask_png: &[u8]) -> Result<Vec<u8>, AiError> {
         let deadline = Instant::now() + self.timeout;
         let template = self.remove_template()?;
-        let image = self.upload(image_png)?;
-        let mask = self.upload(mask_png)?;
+        let image = self.upload(image_png, "image.png")?;
+        let mask = self.upload(mask_png, "mask.png")?;
         let filled = workflow::fill(&template, &[("IMAGE", Var::Text(image)), ("MASK", Var::Text(mask))])?;
         let prompt_id = self.queue(&filled)?;
         let results = self.wait(&prompt_id, deadline)?;
@@ -97,13 +96,14 @@ impl ComfyClient {
         serde_json::from_str(&text).map_err(|e| AiError::Workflow(format!("{name} không phải JSON: {e}")))
     }
 
-    /// `POST /upload/image`: store a PNG under a name no other call uses; returns the name
-    /// a `LoadImage` node takes.
-    pub fn upload(&self, png: &[u8]) -> Result<String, AiError> {
-        let n = self.uploads.fetch_add(1, Ordering::Relaxed);
-        let name = format!("{}-{n}.png", self.client_id);
+    /// `POST /upload/image`: store a PNG as `photocraft/<name>`, replacing what was there;
+    /// returns the name a `LoadImage` node takes. `name` is a plain file name.
+    ///
+    /// Two jobs uploading the same name at once would read each other's files, so run one at
+    /// a time.
+    pub fn upload(&self, png: &[u8], name: &str) -> Result<String, AiError> {
         // The client id holds the start time, so image data cannot plausibly contain it.
-        let boundary = format!("----{}-{n}", self.client_id);
+        let boundary = format!("----{}", self.client_id);
         let mut body = format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{name}\"\r\n\
              Content-Type: image/png\r\n\r\n"
@@ -112,7 +112,8 @@ impl ComfyClient {
         body.extend_from_slice(png);
         body.extend_from_slice(
             format!(
-                "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\ntrue\r\n--{boundary}--\r\n"
+                "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\ntrue\r\n\
+                 --{boundary}\r\nContent-Disposition: form-data; name=\"subfolder\"\r\n\r\n{UPLOAD_FOLDER}\r\n--{boundary}--\r\n"
             )
             .as_bytes(),
         );

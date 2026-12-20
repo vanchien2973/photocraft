@@ -197,7 +197,7 @@ fn fake_comfy(script: Script) -> (String, Arc<Mutex<Vec<Seen>>>) {
             let Some(req) = read_request(&mut s) else { continue };
             let (status, body) = if req.line.starts_with("POST /upload/image ") {
                 uploads += 1;
-                (200, format!(r#"{{"name":"stored-{uploads}.png","subfolder":"","type":"input"}}"#).into_bytes())
+                (200, format!(r#"{{"name":"stored-{uploads}.png","subfolder":"photocraft","type":"input"}}"#).into_bytes())
             } else if req.line.starts_with("POST /prompt ") {
                 (script.prompt.0, script.prompt.1.as_bytes().to_vec())
             } else if req.line.starts_with("GET /history/job-1 ") {
@@ -222,17 +222,14 @@ fn soon() -> Instant {
 }
 
 #[test]
-fn upload_sends_multipart_with_overwrite_and_a_fresh_name() {
+fn upload_sends_multipart_into_the_photocraft_subfolder_with_overwrite() {
     let (endpoint, seen) = fake_comfy(Script { prompt: QUEUED, history: vec!["{}"] });
-    let c = client(endpoint);
-    assert_eq!(c.upload(b"FIRST").expect("upload"), "stored-1.png");
-    c.upload(b"SECOND").expect("upload");
+    client(endpoint).upload(b"PIXELS", "image.png").expect("upload");
     let seen = seen.lock().expect("lock");
-    assert!(seen[0].contains(b"name=\"image\"") && seen[0].contains(b"FIRST"));
-    assert!(seen[0].contains(b"name=\"overwrite\"\r\n\r\ntrue"));
-    let filename = |r: &Seen| String::from_utf8_lossy(&r.body).split("filename=\"").nth(1).and_then(|t| t.split('"').next()).map(str::to_string);
-    assert!(filename(&seen[0]).is_some());
-    assert_ne!(filename(&seen[0]), filename(&seen[1]));
+    assert!(seen[0].contains(b"name=\"image\"; filename=\"image.png\""));
+    assert!(seen[0].contains(b"PIXELS"));
+    assert!(seen[0].contains(b"name=\"overwrite\"\r\n\r\ntrue\r\n"));
+    assert!(seen[0].contains(b"name=\"subfolder\"\r\n\r\nphotocraft\r\n"));
 }
 
 #[test]
@@ -276,10 +273,11 @@ fn remove_object_runs_upload_prompt_history_and_view() {
     let seen = seen.lock().expect("lock");
     let routes: Vec<_> = seen.iter().map(|r| r.line.split(['?', ' ']).nth(1).unwrap_or("")).collect();
     assert_eq!(routes, ["/upload/image", "/upload/image", "/prompt", "/history/job-1", "/history/job-1", "/view"]);
-    assert!(seen[0].contains(b"IMAGE-BYTES") && seen[1].contains(b"MASK-BYTES"));
+    assert!(seen[0].contains(b"filename=\"image.png\"") && seen[0].contains(b"IMAGE-BYTES"));
+    assert!(seen[1].contains(b"filename=\"mask.png\"") && seen[1].contains(b"MASK-BYTES"));
     let prompt: serde_json::Value = serde_json::from_slice(&seen[2].body).expect("json");
-    assert_eq!(prompt["prompt"]["72"]["inputs"]["image"], "stored-1.png");
-    assert_eq!(prompt["prompt"]["75"]["inputs"]["image"], "stored-2.png");
+    assert_eq!(prompt["prompt"]["72"]["inputs"]["image"], "photocraft/stored-1.png");
+    assert_eq!(prompt["prompt"]["75"]["inputs"]["image"], "photocraft/stored-2.png");
     assert!(!prompt.to_string().contains("{{"));
 }
 
