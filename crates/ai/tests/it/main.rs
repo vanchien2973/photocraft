@@ -114,3 +114,20 @@ fn config_rejects_userinfo_trick() {
         assert!(matches!(err, Err(AiError::Config(_))), "{endpoint}: {err:?}");
     }
 }
+
+#[test]
+fn config_allows_remote_endpoint_only_when_asked() {
+    let remote = "[comfy]\nendpoint = \"http://192.168.1.20:8188\"\n";
+    assert!(matches!(AiConfig::from_toml(remote), Err(AiError::Config(_))));
+    assert!(AiConfig::from_toml(&format!("{remote}allow_remote = true\n")).is_ok());
+    let trick = "[comfy]\nendpoint = \"http://127.0.0.1@example.com\"\nallow_remote = true\n";
+    assert!(matches!(AiConfig::from_toml(trick), Err(AiError::Config(_))));
+}
+
+#[test]
+fn config_reads_the_workflow_and_size_keys() {
+    let cfg = AiConfig::from_toml("[comfy]\nremove_workflow = \"r.json\"\nmax_work_side = 512\n").expect("parse");
+    assert_eq!(cfg.comfy.remove_workflow, "r.json");
+    assert_eq!(cfg.comfy.max_work_side, 512);
+    assert!(!cfg.comfy.allow_remote);
+}

@@ -10,12 +10,18 @@ use crate::AiError;
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ComfyConfig {
-    /// Base URL of ComfyUI. Only loopback hosts are accepted.
+    /// Base URL of ComfyUI. Only loopback hosts are accepted unless `allow_remote` is set.
     pub endpoint: String,
+    /// Allow an endpoint on another machine, which sends images off this one.
+    pub allow_remote: bool,
+    /// Longest side, in pixels, of the image sent to be worked on.
+    pub max_work_side: u32,
     /// Time allowed for one request, in seconds.
     pub timeout_secs: u64,
     /// Inpaint workflow (ComfyUI "Export (API)" JSON).
     pub inpaint_workflow: String,
+    /// Object-removal (LaMa) workflow.
+    pub remove_workflow: String,
     /// Upscale workflow (ComfyUI "Export (API)" JSON).
     pub upscale_workflow: String,
     /// Default upscale model file name.
@@ -26,8 +32,11 @@ impl Default for ComfyConfig {
     fn default() -> Self {
         Self {
             endpoint: "http://127.0.0.1:8188".into(),
-            timeout_secs: 180,
-            inpaint_workflow: "workflows/inpaint_api.json".into(),
+            allow_remote: false,
+            max_work_side: 768,
+            timeout_secs: 300,
+            inpaint_workflow: "workflows/inpaint_sd15_api.json".into(),
+            remove_workflow: "workflows/remove_lama_api.json".into(),
             upscale_workflow: "workflows/upscale_api.json".into(),
             upscale_model: "RealESRGAN_x4plus.pth".into(),
         }
@@ -56,7 +65,7 @@ impl ComfyConfig {
         Duration::from_secs(self.timeout_secs)
     }
 
-    /// Reject endpoints that would send images off this machine.
+    /// Reject endpoints that would send images off this machine, unless `allow_remote` is set.
     pub fn validate(&self) -> Result<(), AiError> {
         let rest = self
             .endpoint
@@ -71,7 +80,7 @@ impl ComfyConfig {
             Some(v6) => v6.split(']').next().unwrap_or(""),
             None => authority.split(':').next().unwrap_or(""),
         };
-        if matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        if self.allow_remote || matches!(host, "127.0.0.1" | "localhost" | "::1") {
             Ok(())
         } else {
             Err(AiError::Config(format!(
