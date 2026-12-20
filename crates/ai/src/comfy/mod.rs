@@ -2,15 +2,37 @@
 
 pub mod workflow;
 
-use ureq::Agent;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::config::ComfyConfig;
+use serde_json::Value;
+use ureq::http::Response;
+use ureq::{Agent, Body};
+
 use crate::AiError;
+use crate::config::ComfyConfig;
+
+/// Time between two `/history` polls.
+const POLL: Duration = Duration::from_millis(500);
+/// Largest image ComfyUI may send back.
+const MAX_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// One image a finished job points at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageRef {
+    pub filename: String,
+    pub subfolder: String,
+    /// ComfyUI folder: `output`, or `temp` for `PreviewImage`.
+    pub kind: String,
+}
 
 /// Talks to ComfyUI over HTTP on this machine.
 pub struct ComfyClient {
     base: String,
     agent: Agent,
+    timeout: Duration,
+    client_id: String,
+    uploads: AtomicU64,
 }
 
 impl ComfyClient {
@@ -21,18 +43,187 @@ impl ComfyClient {
             .timeout_global(Some(cfg.timeout()))
             .build()
             .into();
-        Ok(Self { base: cfg.endpoint.trim_end_matches('/').to_string(), agent })
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        Ok(Self {
+            base: cfg.endpoint.trim_end_matches('/').to_string(),
+            agent,
+            timeout: cfg.timeout(),
+            client_id: format!("photocraft-{:x}-{nanos:x}", std::process::id()),
+            uploads: AtomicU64::new(0),
+        })
     }
 
     /// `GET /system_stats`: succeeds when ComfyUI is up.
     pub fn health(&self) -> Result<(), AiError> {
         let url = format!("{}/system_stats", self.base);
-        match self.agent.get(&url).call() {
-            Ok(_) => Ok(()),
-            Err(ureq::Error::StatusCode(status)) => {
-                Err(AiError::Status { endpoint: self.base.clone(), status })
+        self.agent.get(&url).call().map(|_| ()).map_err(|e| self.error(e))
+    }
+
+    /// `POST /upload/image`: store a PNG under a name no other call uses; returns the name
+    /// a `LoadImage` node takes.
+    pub fn upload(&self, png: &[u8]) -> Result<String, AiError> {
+        let n = self.uploads.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{}-{n}.png", self.client_id);
+        // The client id holds the start time, so image data cannot plausibly contain it.
+        let boundary = format!("----{}-{n}", self.client_id);
+        let mut body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{name}\"\r\n\
+             Content-Type: image/png\r\n\r\n"
+        )
+        .into_bytes();
+        body.extend_from_slice(png);
+        body.extend_from_slice(
+            format!(
+                "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\ntrue\r\n--{boundary}--\r\n"
+            )
+            .as_bytes(),
+        );
+        let resp = self
+            .agent
+            .post(&format!("{}/upload/image", self.base))
+            .header("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
+            .send(&body[..])
+            .map_err(|e| self.error(e))?;
+        let v = self.json(resp)?;
+        let stored = v["name"].as_str().ok_or_else(|| AiError::Reply("tải ảnh lên không trả tên file".into()))?;
+        Ok(match v["subfolder"].as_str() {
+            Some(folder) if !folder.is_empty() => format!("{folder}/{stored}"),
+            _ => stored.to_string(),
+        })
+    }
+
+    /// `POST /prompt`: queue a filled workflow; returns its prompt id.
+    pub fn queue(&self, workflow: &Value) -> Result<String, AiError> {
+        let body = serde_json::json!({ "prompt": workflow, "client_id": self.client_id }).to_string();
+        let resp = self
+            .agent
+            .post(&format!("{}/prompt", self.base))
+            .config()
+            // The 400 body says which node is wrong, so read it instead of failing on the status.
+            .http_status_as_error(false)
+            .build()
+            .header("Content-Type", "application/json")
+            .send(body.as_str())
+            .map_err(|e| self.error(e))?;
+        let status = resp.status().as_u16();
+        if status >= 400 {
+            let detail = self.json(resp).ok().filter(|v| status == 400 && v.is_object());
+            return Err(match detail {
+                Some(v) => AiError::Rejected(format!(
+                    "{} node_errors: {}",
+                    v["error"]["message"].as_str().unwrap_or(""),
+                    v["node_errors"]
+                )),
+                None => AiError::Status { endpoint: self.base.clone(), status },
+            });
+        }
+        let v = self.json(resp)?;
+        v["prompt_id"].as_str().map(str::to_string).ok_or_else(|| AiError::Reply("không có prompt_id".into()))
+    }
+
+    /// Poll `GET /history/{id}` every 500 ms until the job has images, fails, or `deadline`
+    /// passes.
+    pub fn wait(&self, prompt_id: &str, deadline: Instant) -> Result<Vec<ImageRef>, AiError> {
+        let timeout = AiError::Timeout { secs: self.timeout.as_secs() };
+        let url = format!("{}/history/{}", self.base, encode(prompt_id));
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(timeout);
             }
-            Err(e) => Err(AiError::Unreachable { endpoint: self.base.clone(), reason: e.to_string() }),
+            let resp = match self.agent.get(&url).config().timeout_global(Some(left)).build().call() {
+                Ok(resp) => resp,
+                Err(ureq::Error::Timeout(_)) => return Err(timeout),
+                Err(e) => return Err(self.error(e)),
+            };
+            if let Some(job) = self.json(resp)?.get(prompt_id) {
+                if job["status"]["status_str"] == "error" {
+                    return Err(AiError::Failed(failure_messages(job)));
+                }
+                let images = images(job);
+                if !images.is_empty() {
+                    return Ok(images);
+                }
+                if job["status"]["completed"] == true {
+                    return Err(AiError::Reply("workflow chạy xong nhưng không có ảnh".into()));
+                }
+            }
+            std::thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
         }
     }
+
+    /// `GET /view`: the bytes of one result image.
+    pub fn download(&self, image: &ImageRef) -> Result<Vec<u8>, AiError> {
+        let url = format!(
+            "{}/view?filename={}&subfolder={}&type={}",
+            self.base,
+            encode(&image.filename),
+            encode(&image.subfolder),
+            encode(&image.kind)
+        );
+        let mut resp = self.agent.get(&url).call().map_err(|e| self.error(e))?;
+        resp.body_mut().with_config().limit(MAX_IMAGE_BYTES).read_to_vec().map_err(|e| self.error(e))
+    }
+
+    fn json(&self, mut resp: Response<Body>) -> Result<Value, AiError> {
+        let text = resp.body_mut().read_to_string().map_err(|e| self.error(e))?;
+        serde_json::from_str(&text).map_err(|e| AiError::Reply(format!("không phải JSON: {e}")))
+    }
+
+    fn error(&self, e: ureq::Error) -> AiError {
+        match e {
+            ureq::Error::StatusCode(status) => AiError::Status { endpoint: self.base.clone(), status },
+            e => AiError::Unreachable { endpoint: self.base.clone(), reason: e.to_string() },
+        }
+    }
+}
+
+/// What a failed job said: the exception of each `execution_error`, else the raw messages.
+fn failure_messages(job: &Value) -> String {
+    let messages = &job["status"]["messages"];
+    let errors: Vec<String> = messages
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m[0] == "execution_error")
+        .map(|m| {
+            format!(
+                "{}: {}",
+                m[1]["node_type"].as_str().unwrap_or("?"),
+                m[1]["exception_message"].as_str().unwrap_or("?").trim()
+            )
+        })
+        .collect();
+    if errors.is_empty() { messages.to_string() } else { errors.join("; ") }
+}
+
+/// Every image in the `outputs` of a history entry.
+fn images(job: &Value) -> Vec<ImageRef> {
+    job["outputs"]
+        .as_object()
+        .into_iter()
+        .flat_map(|outputs| outputs.values())
+        .filter_map(|o| o["images"].as_array())
+        .flatten()
+        .filter_map(|i| {
+            Some(ImageRef {
+                filename: i["filename"].as_str()?.to_string(),
+                subfolder: i["subfolder"].as_str().unwrap_or("").to_string(),
+                kind: i["type"].as_str().unwrap_or("output").to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Percent-encode a query or path component.
+fn encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }

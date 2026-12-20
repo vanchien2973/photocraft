@@ -15,4 +15,16 @@ pub enum AiError {
     /// A workflow file does not match what the caller supplied.
     #[error("Workflow ComfyUI không hợp lệ: {0}")]
     Workflow(String),
+    /// ComfyUI refused the workflow (`POST /prompt` answered 400).
+    #[error("ComfyUI từ chối workflow: {0}")]
+    Rejected(String),
+    /// The job ran and failed.
+    #[error("ComfyUI chạy workflow bị lỗi: {0}")]
+    Failed(String),
+    /// The job did not finish in time.
+    #[error("ComfyUI chưa xong sau {secs} giây")]
+    Timeout { secs: u64 },
+    /// ComfyUI answered with something unexpected.
+    #[error("Trả lời không mong đợi từ ComfyUI: {0}")]
+    Reply(String),
 }

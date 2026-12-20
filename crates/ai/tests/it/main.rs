@@ -1,8 +1,11 @@
 //! Integration tests for `photocraft-ai`.
 
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use photocraft_ai::comfy::ImageRef;
 use photocraft_ai::comfy::workflow::{Var, fill};
 use photocraft_ai::{AiConfig, AiError, ComfyClient};
 
@@ -138,4 +141,129 @@ fn remove_lama_workflow_takes_image_and_mask() {
     let vars = [("IMAGE", Var::Text("in.png".into())), ("MASK", Var::Text("mask.png".into()))];
     let out = fill(&wf, &vars).expect("fill");
     assert!(!out.to_string().contains("{{"));
+}
+
+/// One request the fake ComfyUI received.
+struct Seen {
+    line: String,
+    body: Vec<u8>,
+}
+
+impl Seen {
+    fn contains(&self, needle: &[u8]) -> bool {
+        self.body.windows(needle.len()).any(|w| w == needle)
+    }
+}
+
+fn read_request(s: &mut TcpStream) -> Option<Seen> {
+    let mut data = Vec::new();
+    let mut buf = [0u8; 4096];
+    let head_end = loop {
+        let n = s.read(&mut buf).ok().filter(|n| *n > 0)?;
+        data.extend_from_slice(&buf[..n]);
+        if let Some(i) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&data[..head_end]).to_ascii_lowercase();
+    let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok()).unwrap_or(0);
+    while data.len() < head_end + len {
+        let n = s.read(&mut buf).ok().filter(|n| *n > 0)?;
+        data.extend_from_slice(&buf[..n]);
+    }
+    let line = String::from_utf8_lossy(&data[..head_end]).lines().next()?.to_string();
+    Some(Seen { line, body: data[head_end..].to_vec() })
+}
+
+/// What the fake answers: `history` in turn, repeating the last one.
+struct Script {
+    prompt: (u16, &'static str),
+    history: Vec<&'static str>,
+}
+
+const QUEUED: (u16, &str) = (200, r#"{"prompt_id":"job-1","number":1}"#);
+const DONE: &str = r#"{"job-1":{"outputs":{"76":{"images":[{"filename":"out 1.png","subfolder":"","type":"temp"}]}},"status":{"status_str":"success","completed":true,"messages":[]}}}"#;
+const RESULT: &[u8] = b"\x89PNG-fake-result";
+
+/// Serve upload, prompt, history and view by path on a loopback port.
+fn fake_comfy(script: Script) -> (String, Arc<Mutex<Vec<Seen>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        let (mut uploads, mut polls) = (0, 0);
+        for mut s in listener.incoming().flatten() {
+            let Some(req) = read_request(&mut s) else { continue };
+            let (status, body) = if req.line.starts_with("POST /upload/image ") {
+                uploads += 1;
+                (200, format!(r#"{{"name":"stored-{uploads}.png","subfolder":"","type":"input"}}"#).into_bytes())
+            } else if req.line.starts_with("POST /prompt ") {
+                (script.prompt.0, script.prompt.1.as_bytes().to_vec())
+            } else if req.line.starts_with("GET /history/job-1 ") {
+                let body = script.history[polls.min(script.history.len() - 1)];
+                polls += 1;
+                (200, body.as_bytes().to_vec())
+            } else if req.line.starts_with("GET /view?filename=out%201.png&subfolder=&type=temp ") {
+                (200, RESULT.to_vec())
+            } else {
+                (404, Vec::new())
+            };
+            log.lock().expect("lock").push(req);
+            let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = s.write_all(head.as_bytes()).and_then(|()| s.write_all(&body));
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), seen)
+}
+
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(5)
+}
+
+#[test]
+fn upload_sends_multipart_with_overwrite_and_a_fresh_name() {
+    let (endpoint, seen) = fake_comfy(Script { prompt: QUEUED, history: vec!["{}"] });
+    let c = client(endpoint);
+    assert_eq!(c.upload(b"FIRST").expect("upload"), "stored-1.png");
+    c.upload(b"SECOND").expect("upload");
+    let seen = seen.lock().expect("lock");
+    assert!(seen[0].contains(b"name=\"image\"") && seen[0].contains(b"FIRST"));
+    assert!(seen[0].contains(b"name=\"overwrite\"\r\n\r\ntrue"));
+    let filename = |r: &Seen| String::from_utf8_lossy(&r.body).split("filename=\"").nth(1).and_then(|t| t.split('"').next()).map(str::to_string);
+    assert!(filename(&seen[0]).is_some());
+    assert_ne!(filename(&seen[0]), filename(&seen[1]));
+}
+
+#[test]
+fn wait_polls_until_the_job_is_done_then_download_fetches_it() {
+    let (endpoint, seen) = fake_comfy(Script { prompt: QUEUED, history: vec!["{}", DONE] });
+    let c = client(endpoint);
+    let images = c.wait("job-1", soon()).expect("wait");
+    assert_eq!(images, [ImageRef { filename: "out 1.png".into(), subfolder: String::new(), kind: "temp".into() }]);
+    assert_eq!(c.download(&images[0]).expect("download"), RESULT);
+    assert_eq!(seen.lock().expect("lock").iter().filter(|r| r.line.starts_with("GET /history/")).count(), 2);
+}
+
+#[test]
+fn queue_reports_node_errors_from_a_400() {
+    let reply = r#"{"error":{"message":"Prompt outputs failed validation"},"node_errors":{"73":{"errors":[{"details":"big-lama.pt not in list"}]}}}"#;
+    let (endpoint, _) = fake_comfy(Script { prompt: (400, reply), history: vec!["{}"] });
+    let err = client(endpoint).queue(&serde_json::json!({})).expect_err("rejected");
+    assert!(matches!(&err, AiError::Rejected(m) if m.contains("big-lama.pt not in list")), "{err:?}");
+}
+
+#[test]
+fn wait_reports_the_messages_of_a_failed_job() {
+    let failed = r#"{"job-1":{"outputs":{},"status":{"status_str":"error","completed":false,"messages":[["execution_start",{}],["execution_error",{"node_type":"INPAINT_InpaintWithModel","exception_message":"out of memory"}]]}}}"#;
+    let (endpoint, _) = fake_comfy(Script { prompt: QUEUED, history: vec![failed] });
+    let err = client(endpoint).wait("job-1", soon()).expect_err("failed");
+    assert!(matches!(&err, AiError::Failed(m) if m.contains("out of memory")), "{err:?}");
+}
+
+#[test]
+fn wait_gives_up_at_the_deadline() {
+    let (endpoint, _) = fake_comfy(Script { prompt: QUEUED, history: vec!["{}"] });
+    let err = client(endpoint).wait("job-1", Instant::now() + Duration::from_millis(700)).expect_err("deadline");
+    assert!(matches!(err, AiError::Timeout { .. }), "{err:?}");
 }
