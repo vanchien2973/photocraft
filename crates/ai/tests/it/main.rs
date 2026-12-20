@@ -131,3 +131,11 @@ fn config_reads_the_workflow_and_size_keys() {
     assert_eq!(cfg.comfy.max_work_side, 512);
     assert!(!cfg.comfy.allow_remote);
 }
+
+#[test]
+fn remove_lama_workflow_takes_image_and_mask() {
+    let wf = serde_json::from_str(include_str!("../../workflows/remove_lama_api.json")).expect("json");
+    let vars = [("IMAGE", Var::Text("in.png".into())), ("MASK", Var::Text("mask.png".into()))];
+    let out = fill(&wf, &vars).expect("fill");
+    assert!(!out.to_string().contains("{{"));
+}
