@@ -9,8 +9,8 @@ use serde_json::Value;
 use ureq::http::Response;
 use ureq::{Agent, Body};
 
-use crate::AiError;
 use crate::config::AiConfig;
+use crate::{AiBackend, AiError};
 use workflow::Var;
 
 /// The LaMa workflow used when `ai.toml` names none.
@@ -68,20 +68,6 @@ impl ComfyClient {
     pub fn health(&self) -> Result<(), AiError> {
         let url = format!("{}/system_stats", self.base);
         self.agent.get(&url).call().map(|_| ()).map_err(|e| self.error(e))
-    }
-
-    /// Remove what `mask_png` marks white from `image_png` with the `remove_workflow` (LaMa);
-    /// returns the resulting PNG. The whole run shares one `timeout_secs` deadline.
-    pub fn remove_object(&self, image_png: &[u8], mask_png: &[u8]) -> Result<Vec<u8>, AiError> {
-        let deadline = Instant::now() + self.timeout;
-        let template = self.remove_template()?;
-        let image = self.upload(image_png, "image.png", deadline)?;
-        let mask = self.upload(mask_png, "mask.png", deadline)?;
-        let filled = workflow::fill(&template, &[("IMAGE", Var::Text(image)), ("MASK", Var::Text(mask))])?;
-        let prompt_id = self.queue(&filled, deadline)?;
-        let results = self.wait(&prompt_id, deadline)?;
-        let first = results.first().ok_or_else(|| AiError::Reply("workflow chạy xong nhưng không có ảnh".into()))?;
-        self.download(first)
     }
 
     fn remove_template(&self) -> Result<Value, AiError> {
@@ -165,10 +151,13 @@ impl ComfyClient {
     }
 
     /// Poll `GET /history/{id}` every 500 ms until the job has images, fails, or `deadline`
-    /// passes.
-    pub fn wait(&self, prompt_id: &str, deadline: Instant) -> Result<Vec<ImageRef>, AiError> {
+    /// passes. `cancel` is asked before every poll; ComfyUI itself keeps running the job.
+    pub fn wait(&self, prompt_id: &str, deadline: Instant, cancel: &dyn Fn() -> bool) -> Result<Vec<ImageRef>, AiError> {
         let url = format!("{}/history/{}", self.base, encode(prompt_id));
         loop {
+            if cancel() {
+                return Err(AiError::Cancelled);
+            }
             let left = self.left(deadline)?;
             let resp = self.agent.get(&url).config().timeout_global(Some(left)).build().call().map_err(|e| self.error(e))?;
             if let Some(job) = self.json(resp)?.get(prompt_id) {
@@ -218,6 +207,24 @@ impl ComfyClient {
             ureq::Error::Timeout(_) => AiError::Timeout { secs: self.timeout.as_secs() },
             e => AiError::Unreachable { endpoint: self.base.clone(), reason: e.to_string() },
         }
+    }
+}
+
+impl AiBackend for ComfyClient {
+    /// Run the `remove_workflow` (LaMa). The whole run shares one `timeout_secs` deadline.
+    fn remove_object(&self, image_png: &[u8], mask_png: &[u8], cancel: &dyn Fn() -> bool) -> Result<Vec<u8>, AiError> {
+        if cancel() {
+            return Err(AiError::Cancelled);
+        }
+        let deadline = Instant::now() + self.timeout;
+        let template = self.remove_template()?;
+        let image = self.upload(image_png, "image.png", deadline)?;
+        let mask = self.upload(mask_png, "mask.png", deadline)?;
+        let filled = workflow::fill(&template, &[("IMAGE", Var::Text(image)), ("MASK", Var::Text(mask))])?;
+        let prompt_id = self.queue(&filled, deadline)?;
+        let results = self.wait(&prompt_id, deadline, cancel)?;
+        let first = results.first().ok_or_else(|| AiError::Reply("workflow chạy xong nhưng không có ảnh".into()))?;
+        self.download(first)
     }
 }
 

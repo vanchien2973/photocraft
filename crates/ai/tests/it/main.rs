@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use photocraft_ai::comfy::ImageRef;
 use photocraft_ai::comfy::workflow::{Var, fill};
-use photocraft_ai::{AiConfig, AiError, ComfyClient};
+use photocraft_ai::{AiBackend, AiConfig, AiError, ComfyClient};
 
 /// Serve one canned HTTP response on a loopback port; returns the endpoint.
 fn serve_once(response: &'static str) -> String {
@@ -236,7 +236,7 @@ fn upload_sends_multipart_into_the_photocraft_subfolder_with_overwrite() {
 fn wait_polls_until_the_job_is_done_then_download_fetches_it() {
     let (endpoint, seen) = fake_comfy(Script { prompt: QUEUED, history: vec!["{}", DONE] });
     let c = client(endpoint);
-    let images = c.wait("job-1", soon()).expect("wait");
+    let images = c.wait("job-1", soon(), &|| false).expect("wait");
     assert_eq!(images, [ImageRef { filename: "out 1.png".into(), subfolder: String::new(), kind: "temp".into() }]);
     assert_eq!(c.download(&images[0]).expect("download"), RESULT);
     assert_eq!(seen.lock().expect("lock").iter().filter(|r| r.line.starts_with("GET /history/")).count(), 2);
@@ -254,21 +254,21 @@ fn queue_reports_node_errors_from_a_400() {
 fn wait_reports_the_messages_of_a_failed_job() {
     let failed = r#"{"job-1":{"outputs":{},"status":{"status_str":"error","completed":false,"messages":[["execution_start",{}],["execution_error",{"node_type":"INPAINT_InpaintWithModel","exception_message":"out of memory"}]]}}}"#;
     let (endpoint, _) = fake_comfy(Script { prompt: QUEUED, history: vec![failed] });
-    let err = client(endpoint).wait("job-1", soon()).expect_err("failed");
+    let err = client(endpoint).wait("job-1", soon(), &|| false).expect_err("failed");
     assert!(matches!(&err, AiError::Failed(m) if m.contains("out of memory")), "{err:?}");
 }
 
 #[test]
 fn wait_gives_up_at_the_deadline() {
     let (endpoint, _) = fake_comfy(Script { prompt: QUEUED, history: vec!["{}"] });
-    let err = client(endpoint).wait("job-1", Instant::now() + Duration::from_millis(700)).expect_err("deadline");
+    let err = client(endpoint).wait("job-1", Instant::now() + Duration::from_millis(700), &|| false).expect_err("deadline");
     assert!(matches!(err, AiError::Timeout { .. }), "{err:?}");
 }
 
 #[test]
 fn remove_object_runs_upload_prompt_history_and_view() {
     let (endpoint, seen) = fake_comfy(Script { prompt: QUEUED, history: vec!["{}", DONE] });
-    assert_eq!(client(endpoint).remove_object(b"IMAGE-BYTES", b"MASK-BYTES").expect("remove"), RESULT);
+    assert_eq!(client(endpoint).remove_object(b"IMAGE-BYTES", b"MASK-BYTES", &|| false).expect("remove"), RESULT);
 
     let seen = seen.lock().expect("lock");
     let routes: Vec<_> = seen.iter().map(|r| r.line.split(['?', ' ']).nth(1).unwrap_or("")).collect();
@@ -287,7 +287,7 @@ fn remove_object_stops_at_the_configured_timeout() {
     let mut cfg = AiConfig::default();
     cfg.comfy.endpoint = endpoint;
     cfg.comfy.timeout_secs = 1;
-    let err = ComfyClient::new(&cfg).expect("client").remove_object(b"I", b"M").expect_err("deadline");
+    let err = ComfyClient::new(&cfg).expect("client").remove_object(b"I", b"M", &|| false).expect_err("deadline");
     assert!(matches!(err, AiError::Timeout { secs: 1 }), "{err:?}");
 }
 
@@ -295,7 +295,7 @@ fn remove_object_stops_at_the_configured_timeout() {
 fn remove_object_names_a_missing_workflow_file() {
     let mut cfg = AiConfig::default();
     cfg.comfy.remove_workflow = Some("workflows/no-such-file.json".into());
-    let err = ComfyClient::new(&cfg).expect("client").remove_object(b"I", b"M").expect_err("no file");
+    let err = ComfyClient::new(&cfg).expect("client").remove_object(b"I", b"M", &|| false).expect_err("no file");
     assert!(matches!(&err, AiError::Workflow(m) if m.contains("no-such-file")), "{err:?}");
 }
 
@@ -311,7 +311,7 @@ fn live_comfy_removes_the_masked_object() {
     let image = include_bytes!("../fixtures/remove_image.png");
     let out = ComfyClient::new(&cfg)
         .expect("client")
-        .remove_object(image, include_bytes!("../fixtures/remove_mask.png"))
+        .remove_object(image, include_bytes!("../fixtures/remove_mask.png"), &|| false)
         .expect("remove");
     // PNG signature, then the same width and height as the input.
     assert_eq!(out.get(..8), image.get(..8));
@@ -336,7 +336,7 @@ fn remove_workflow_does_not_depend_on_the_current_directory() {
         std::fs::write(config.join("ai.toml"), format!("[comfy]\nendpoint = \"{endpoint}\"\n{toml}")).expect("ai.toml");
         let cfg = AiConfig::load(&config.join("ai.toml")).expect("load");
         assert_eq!(cfg.config_dir.as_deref(), Some(config.as_path()));
-        ComfyClient::new(&cfg).expect("client").remove_object(b"I", b"M").expect("remove");
+        ComfyClient::new(&cfg).expect("client").remove_object(b"I", b"M", &|| false).expect("remove");
         let seen = seen.lock().expect("lock");
         let prompt = seen.iter().find(|r| r.line.starts_with("POST /prompt ")).expect("queued");
         let body: serde_json::Value = serde_json::from_slice(&prompt.body).expect("json");
@@ -369,4 +369,26 @@ fn upload_and_queue_give_up_on_a_server_that_does_not_answer() {
     assert!(matches!(err, AiError::Timeout { .. }), "{err:?}");
     let err = c.queue(&serde_json::json!({}), short()).expect_err("queue");
     assert!(matches!(err, AiError::Timeout { .. }), "{err:?}");
+}
+
+#[test]
+fn wait_asks_cancel_before_every_poll() {
+    let (endpoint, seen) = fake_comfy(Script { prompt: QUEUED, history: vec!["{}"] });
+    let asked = std::cell::Cell::new(0);
+    // Not cancelled for two polls, cancelled at the third.
+    let cancel = || {
+        asked.set(asked.get() + 1);
+        asked.get() > 2
+    };
+    let err = client(endpoint).wait("job-1", soon(), &cancel).expect_err("cancelled");
+    assert!(matches!(err, AiError::Cancelled), "{err:?}");
+    assert_eq!(seen.lock().expect("lock").len(), 2);
+}
+
+#[test]
+fn a_cancelled_removal_through_the_trait_sends_nothing() {
+    let (endpoint, seen) = fake_comfy(Script { prompt: QUEUED, history: vec![DONE] });
+    let backend: std::sync::Arc<dyn AiBackend> = std::sync::Arc::new(client(endpoint));
+    assert!(matches!(backend.remove_object(b"I", b"M", &|| true), Err(AiError::Cancelled)));
+    assert!(seen.lock().expect("lock").is_empty());
 }

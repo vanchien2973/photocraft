@@ -27,4 +27,7 @@ pub enum AiError {
     /// ComfyUI answered with something unexpected.
     #[error("Trả lời không mong đợi từ ComfyUI: {0}")]
     Reply(String),
+    /// The caller asked to stop.
+    #[error("Đã hủy")]
+    Cancelled,
 }
