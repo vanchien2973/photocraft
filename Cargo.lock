@@ -6894,6 +6894,7 @@ dependencies = [
  "photocraft-ai",
  "photocraft-algo",
  "photocraft-color",
+ "photocraft-compose",
  "photocraft-doc",
  "photocraft-engine-core",
  "photocraft-geom",

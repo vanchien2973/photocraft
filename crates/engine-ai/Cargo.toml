@@ -21,3 +21,6 @@ photocraft-geom = { workspace = true }
 photocraft-raster = { workspace = true }
 png = "0.18"
 serde_json = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+photocraft-compose = { workspace = true }
