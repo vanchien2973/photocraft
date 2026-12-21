@@ -121,6 +121,47 @@ fn work_size(w: usize, h: usize, max_side: u32) -> (usize, usize) {
     (scale(w), scale(h))
 }
 
+/// How a shrunk cell combines the pixels it covers.
+#[derive(Clone, Copy)]
+enum Reduce {
+    /// The mean: a picture keeps its tones and does not alias.
+    Average,
+    /// The largest: a mask keeps a line thinner than a cell.
+    Max,
+}
+
+/// Shrink `img` (`channels` per pixel, `from` wide and high) to `to`, no larger than `from`. The
+/// source is split into `to` cells, each source pixel in exactly one, and each cell becomes one
+/// pixel. (`photocraft_algo` has no area filter for a size that is not a whole step: its
+/// `RgbImage::downsample` takes whole steps, which would halve an 800 px area to 400.)
+fn shrink(img: &[f32], channels: usize, from: (usize, usize), to: (usize, usize), how: Reduce) -> Vec<f32> {
+    let (w, h) = from;
+    let cell = |o: usize, n: usize, full: usize| o * full / n..(o + 1) * full / n;
+    let mut out = Vec::with_capacity(to.0 * to.1 * channels);
+    for oy in 0..to.1 {
+        for ox in 0..to.0 {
+            for c in 0..channels {
+                let (mut sum, mut max, mut count) = (0.0f32, f32::MIN, 0u32);
+                for y in cell(oy, to.1, h) {
+                    for x in cell(ox, to.0, w) {
+                        let v = img.get((y * w + x) * channels + c).copied().unwrap_or(0.0);
+                        sum += v;
+                        max = max.max(v);
+                        count += 1;
+                    }
+                }
+                out.push(match how {
+                    Reduce::Average if count > 0 => sum / count as f32,
+                    Reduce::Max if count > 0 => max,
+                    _ => 0.0,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// `img` enlarged (or kept) from `from` to `to`.
 fn resized(img: Vec<f32>, channels: usize, from: (usize, usize), to: (usize, usize)) -> Vec<f32> {
     if from == to { img } else { resize_bilinear(from.0, from.1, channels, &img, to.0, to.1) }
 }
@@ -151,8 +192,9 @@ fn fill(r: &Request, ctx: &JobCtx) -> Result<Filled> {
 
     let small = work_size(size.0, size.1, r.max_side);
     let rgb = rgba.iter().flat_map(|p| [p[0], p[1], p[2]]).map(|v| f32::from(v) / 255.0).collect();
-    let image: Vec<u8> = resized(rgb, 3, size, small).into_iter().map(byte).collect();
-    let mask: Vec<u8> = resized(cover.clone(), 1, size, small).into_iter().map(|c| if c >= 0.5 { 255 } else { 0 }).collect();
+    let rgb: Vec<f32> = rgb;
+    let image: Vec<u8> = shrink(&rgb, 3, size, small, Reduce::Average).into_iter().map(byte).collect();
+    let mask: Vec<u8> = shrink(&cover, 1, size, small, Reduce::Max).into_iter().map(|c| if c >= 0.5 { 255 } else { 0 }).collect();
     if !mask.contains(&255) {
         return Err(EngineError::Other("the selection is too faint or too small to fill: nothing in it is selected 50% or more".into()));
     }

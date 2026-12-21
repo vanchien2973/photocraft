@@ -106,18 +106,18 @@ fn fill(surface: &mut Surface, r: Rect, pixel: &[f32]) {
     surface.write_region(r, &data);
 }
 
-/// A `size` x `size` document of `mode` and `depth` with a pixel layer of `color` (straight RGBA)
-/// active, and no selection.
-fn document(size: u32, mode: ColorMode, depth: SampleType, color: [f32; 4]) -> (Session, LayerId) {
+/// A `width` x `height` document of `mode` and `depth` with a pixel layer of `color` (straight
+/// RGBA) active, and no selection.
+fn document(width: u32, height: u32, mode: ColorMode, depth: SampleType, color: [f32; 4]) -> (Session, LayerId) {
     let mut s = photocraft_engine_ai::session();
-    s.add_document(Document::new("Test", Size { width: size, height: size }, mode, depth), None);
+    s.add_document(Document::new("Test", Size { width, height }, mode, depth), None);
     let id = s
         .edit("Layer", |doc, active| {
             let format = PixelFormat::new(mode, depth, true);
             let mut layer = Layer::raster("Source", format);
             let mut encoded = [0.0f32; 8];
             let n = from_rgba_into(&format, color, &mut encoded);
-            fill(layer.surface_mut().expect("raster"), Rect::new(0, 0, size as i32, size as i32), &encoded[..n]);
+            fill(layer.surface_mut().expect("raster"), Rect::new(0, 0, width as i32, height as i32), &encoded[..n]);
             let id = layer_place::insert_new(doc, *active, layer, layer_place::Place::Above);
             *active = Some(id);
             Ok(id)
@@ -128,7 +128,7 @@ fn document(size: u32, mode: ColorMode, depth: SampleType, color: [f32; 4]) -> (
 
 /// A 200 x 200 RGB document with a blue layer.
 fn blue_document() -> (Session, LayerId) {
-    document(200, ColorMode::Rgb, SampleType::U8, [0.0, 0.0, 1.0, 1.0])
+    document(200, 200, ColorMode::Rgb, SampleType::U8, [0.0, 0.0, 1.0, 1.0])
 }
 
 fn select(s: &mut Session, areas: &[(Rect, f32)]) {
@@ -310,7 +310,7 @@ fn other_colour_modes_keep_their_format_and_show_the_result() {
     let skin = [0.8, 0.5, 0.3, 1.0];
     for (mode, depth) in [(ColorMode::Rgb, SampleType::U16), (ColorMode::Cmyk, SampleType::U8)] {
         let (_, _turn) = with_backend(Behaviour::Echo, 0);
-        let (mut s, source) = document(200, mode, depth, skin);
+        let (mut s, source) = document(200, 200, mode, depth, skin);
         select_hole_with_soft_edge(&mut s);
         let before = shown(&s, 100, 100);
         s.execute("ai.generativeFill", json!({})).expect("echo");
@@ -328,4 +328,53 @@ fn other_colour_modes_keep_their_format_and_show_the_result() {
         assert!(red[0] > 150 && red[1] < 90 && red[2] < 90, "{mode:?}/{depth:?}: red shows as {red:?}");
         assert_eq!(shown(&s, 60, 100), before, "outside the selection nothing moves");
     }
+}
+
+/// The mask is shrunk by the largest value of each cell: a line one pixel thick across 3000
+/// pixels (scaled to 768) must still be there in every column, or the model would leave it.
+/// With `expand` 5 the line falls between two samples of a bilinear shrink, which would drop it.
+#[test]
+fn a_one_pixel_mask_line_survives_shrinking_a_3000_pixel_area() {
+    let (fake, _turn) = with_backend(Behaviour::Red, 768);
+    let (mut s, _) = document(3000, 200, ColorMode::Rgb, SampleType::U8, [0.0, 0.0, 1.0, 1.0]);
+    select(&mut s, &[(Rect::new(0, 100, 3000, 101), 1.0)]);
+
+    s.execute("ai.generativeFill", json!({"expand": 5})).expect("fill");
+
+    let received = fake.received.lock().expect("received");
+    let [sent] = &received[..] else { panic!("one call, got {}", received.len()) };
+    assert_eq!(sent.width, 768, "scaled to the work size");
+    let columns = sent.width as usize;
+    for x in 0..columns {
+        let white = sent.mask.iter().skip(x).step_by(columns).filter(|v| **v == 255).count();
+        assert_eq!(white, 1, "column {x} keeps the line");
+    }
+    assert_eq!(shown(&s, 1500, 100), RED, "the line at full size is filled");
+    assert_eq!(shown(&s, 1500, 60), BLUE);
+}
+
+/// The picture is shrunk by the mean of each cell. Columns of white, black, black repeat every
+/// three pixels and the area is shrunk by exactly three, so every cell must come out a third white.
+/// Picking one pixel per cell would give pure white or black.
+#[test]
+fn the_picture_is_averaged_not_sampled_when_shrunk() {
+    let (fake, _turn) = with_backend(Behaviour::Red, 66);
+    let (mut s, _) = document(198, 198, ColorMode::Rgb, SampleType::U8, [0.0, 0.0, 0.0, 1.0]);
+    s.edit("Stripes", |doc, active| {
+        let id = active.expect("layer");
+        let surface = doc.layer_mut(id).and_then(Layer::surface_mut).expect("pixels");
+        for x in (0..198).step_by(3) {
+            fill(surface, Rect::new(x, 0, x + 1, 198), &[1.0, 1.0, 1.0, 1.0]);
+        }
+        Ok(())
+    })
+    .expect("stripes");
+    select(&mut s, &[(HOLE, 1.0)]);
+
+    s.execute("ai.generativeFill", json!({})).expect("fill");
+
+    let received = fake.received.lock().expect("received");
+    let [sent] = &received[..] else { panic!("one call, got {}", received.len()) };
+    assert_eq!((sent.width, sent.height), (66, 66));
+    assert!(sent.rgb.iter().all(|v| (84..=86).contains(v)), "a third of 255 everywhere");
 }
