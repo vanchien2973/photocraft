@@ -316,6 +316,9 @@ fn other_colour_modes_keep_their_format_and_show_the_result() {
         s.execute("ai.generativeFill", json!({})).expect("echo");
         let after = shown(&s, 100, 100);
         eprintln!("{mode:?}/{depth:?}: shown before {before:?}, after the backend returned the picture unchanged {after:?}");
+        for c in 0..4 {
+            assert!(before[c].abs_diff(after[c]) <= 1, "{mode:?}/{depth:?}: channel {c} moved from {before:?} to {after:?}");
+        }
 
         photocraft_engine_ai::set_backend(Arc::new(Fake { behaviour: Mutex::new(Behaviour::Red), received: Mutex::new(Vec::new()) }));
         s.execute("edit.undo", json!({})).expect("undo");
