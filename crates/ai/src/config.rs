@@ -19,15 +19,25 @@ pub struct ComfyConfig {
     pub max_work_side: u32,
     /// Time allowed for one request, in seconds.
     pub timeout_secs: u64,
-    /// Inpaint workflow (ComfyUI "Export (API)" JSON).
-    pub inpaint_workflow: String,
+    /// Inpaint workflow (ComfyUI "Export (API)" JSON); `None`: none yet, so no built-in one.
+    /// A relative path is read from the folder of `ai.toml`.
+    pub inpaint_workflow: Option<String>,
     /// Object-removal (LaMa) workflow file; `None` uses the built-in one. A relative path is
     /// read from the folder of `ai.toml`.
     pub remove_workflow: Option<String>,
-    /// Upscale workflow (ComfyUI "Export (API)" JSON).
-    pub upscale_workflow: String,
-    /// Default upscale model file name.
-    pub upscale_model: String,
+    /// Upscale workflow (ComfyUI "Export (API)" JSON); `None` uses the built-in one. A relative
+    /// path is read from the folder of `ai.toml`.
+    pub upscale_workflow: Option<String>,
+    /// Model file (in ComfyUI's `models/upscale_models`) for a 2x upscale.
+    pub upscale_model_2x: String,
+    /// Model file for a 4x upscale.
+    pub upscale_model_4x: String,
+    /// Time allowed for one upscale, in seconds; it takes longer than the other calls.
+    pub upscale_timeout_secs: u64,
+    /// Largest picture, in megapixels, that a 2x upscale may be given.
+    pub upscale_max_megapixels_2x: f64,
+    /// Largest picture, in megapixels, that a 4x upscale may be given.
+    pub upscale_max_megapixels_4x: f64,
 }
 
 impl Default for ComfyConfig {
@@ -37,10 +47,14 @@ impl Default for ComfyConfig {
             allow_remote: false,
             max_work_side: 768,
             timeout_secs: 300,
-            inpaint_workflow: "workflows/inpaint_sd15_api.json".into(),
+            inpaint_workflow: None,
             remove_workflow: None,
-            upscale_workflow: "workflows/upscale_api.json".into(),
-            upscale_model: "RealESRGAN_x4plus.pth".into(),
+            upscale_workflow: None,
+            upscale_model_2x: "RealESRGAN_x2plus.pth".into(),
+            upscale_model_4x: "RealESRGAN_x4plus.pth".into(),
+            upscale_timeout_secs: 900,
+            upscale_max_megapixels_2x: 2.0,
+            upscale_max_megapixels_4x: 1.0,
         }
     }
 }
@@ -81,8 +95,18 @@ impl ComfyConfig {
         Duration::from_secs(self.timeout_secs)
     }
 
+    /// Upscale time limit as a `Duration`.
+    pub fn upscale_timeout(&self) -> Duration {
+        Duration::from_secs(self.upscale_timeout_secs)
+    }
+
     /// Reject endpoints that would send images off this machine, unless `allow_remote` is set.
     pub fn validate(&self) -> Result<(), AiError> {
+        for (key, value) in [("upscale_max_megapixels_2x", self.upscale_max_megapixels_2x), ("upscale_max_megapixels_4x", self.upscale_max_megapixels_4x)] {
+            if !(value.is_finite() && value > 0.0) {
+                return Err(AiError::Config(format!("{key} phải là số dương: {value}")));
+            }
+        }
         let rest = self
             .endpoint
             .strip_prefix("http://")

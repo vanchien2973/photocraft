@@ -18,6 +18,10 @@ impl AiBackend for Misconfigured {
     fn remove_object(&self, _: &[u8], _: &[u8], _: &dyn Fn() -> bool) -> Result<Vec<u8>, AiError> {
         Err(AiError::Config(self.0.clone()))
     }
+
+    fn upscale(&self, _: &[u8], _: &str, _: &dyn Fn() -> bool) -> Result<Vec<u8>, AiError> {
+        Err(AiError::Config(self.0.clone()))
+    }
 }
 
 fn comfy(config: Result<AiConfig, AiError>) -> Arc<dyn AiBackend> {

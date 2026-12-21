@@ -15,6 +15,8 @@ use workflow::Var;
 
 /// The LaMa workflow used when `ai.toml` names none.
 const REMOVE_WORKFLOW: &str = include_str!("../../workflows/remove_lama_api.json");
+/// The upscale workflow used when `ai.toml` names none.
+const UPSCALE_WORKFLOW: &str = include_str!("../../workflows/upscale_api.json");
 /// ComfyUI input subfolder for uploads, so they stay apart from the user's own inputs.
 const UPLOAD_FOLDER: &str = "photocraft";
 /// Time between two `/history` polls.
@@ -36,9 +38,12 @@ pub struct ComfyClient {
     base: String,
     agent: Agent,
     timeout: Duration,
+    upscale_timeout: Duration,
     client_id: String,
     /// `None`: the built-in workflow.
     remove_workflow: Option<PathBuf>,
+    /// `None`: the built-in workflow.
+    upscale_workflow: Option<PathBuf>,
 }
 
 impl ComfyClient {
@@ -55,12 +60,10 @@ impl ComfyClient {
             base: cfg.endpoint.trim_end_matches('/').to_string(),
             agent,
             timeout: cfg.timeout(),
+            upscale_timeout: cfg.upscale_timeout(),
             client_id: format!("photocraft-{:x}-{nanos:x}", std::process::id()),
-            // `join` keeps an absolute path as it is.
-            remove_workflow: cfg.remove_workflow.as_ref().map(|file| match &config.config_dir {
-                Some(dir) => dir.join(file),
-                None => PathBuf::from(file),
-            }),
+            remove_workflow: workflow_path(cfg.remove_workflow.as_deref(), config),
+            upscale_workflow: workflow_path(cfg.upscale_workflow.as_deref(), config),
         })
     }
 
@@ -70,16 +73,25 @@ impl ComfyClient {
         self.agent.get(&url).call().map(|_| ()).map_err(|e| self.error(e))
     }
 
-    fn remove_template(&self) -> Result<Value, AiError> {
-        let (name, text) = match &self.remove_workflow {
+    /// The workflow in `file`, or the built-in `builtin` (called `what`) when there is no file.
+    fn template(file: Option<&PathBuf>, builtin: &str, what: &str) -> Result<Value, AiError> {
+        let (name, text) = match file {
             Some(path) => {
                 let name = path.display().to_string();
                 let text = std::fs::read_to_string(path).map_err(|e| AiError::Workflow(format!("không đọc được {name}: {e}")))?;
                 (name, text.into())
             }
-            None => ("workflow LaMa có sẵn".to_string(), std::borrow::Cow::from(REMOVE_WORKFLOW)),
+            None => (what.to_string(), std::borrow::Cow::from(builtin)),
         };
         serde_json::from_str(&text).map_err(|e| AiError::Workflow(format!("{name} không phải JSON: {e}")))
+    }
+
+    fn remove_template(&self) -> Result<Value, AiError> {
+        Self::template(self.remove_workflow.as_ref(), REMOVE_WORKFLOW, "workflow LaMa có sẵn")
+    }
+
+    fn upscale_template(&self) -> Result<Value, AiError> {
+        Self::template(self.upscale_workflow.as_ref(), UPSCALE_WORKFLOW, "workflow upscale có sẵn")
     }
 
     /// `POST /upload/image`: store a PNG as `photocraft/<name>`, replacing what was there;
@@ -226,6 +238,38 @@ impl AiBackend for ComfyClient {
         let first = results.first().ok_or_else(|| AiError::Reply("workflow chạy xong nhưng không có ảnh".into()))?;
         self.download(first)
     }
+
+    /// Run the `upscale_workflow` with `model`. The whole run shares one `upscale_timeout_secs`
+    /// deadline.
+    fn upscale(&self, image_png: &[u8], model: &str, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>, AiError> {
+        if cancel() {
+            return Err(AiError::Cancelled);
+        }
+        let deadline = Instant::now() + self.upscale_timeout;
+        let template = self.upscale_template()?;
+        let run = || {
+            let image = self.upload(image_png, "upscale.png", deadline)?;
+            let filled = workflow::fill(&template, &[("IMAGE", Var::Text(image)), ("UPSCALE_MODEL", Var::Text(model.to_string()))])?;
+            let prompt_id = self.queue(&filled, deadline)?;
+            let results = self.wait(&prompt_id, deadline, cancel)?;
+            let first = results.first().ok_or_else(|| AiError::Reply("workflow chạy xong nhưng không có ảnh".into()))?;
+            self.download(first)
+        };
+        // The calls report `timeout_secs`; this run was allowed `upscale_timeout_secs`.
+        run().map_err(|e| match e {
+            AiError::Timeout { .. } => AiError::Timeout { secs: self.upscale_timeout.as_secs() },
+            e => e,
+        })
+    }
+}
+
+/// Where a workflow file named in `ai.toml` is: a relative path starts in the folder of
+/// `ai.toml`, and `join` keeps an absolute path as it is.
+fn workflow_path(file: Option<&str>, config: &AiConfig) -> Option<PathBuf> {
+    file.map(|file| match &config.config_dir {
+        Some(dir) => dir.join(file),
+        None => PathBuf::from(file),
+    })
 }
 
 /// What a failed job said: the exception of each `execution_error`, else the raw messages.

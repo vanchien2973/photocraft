@@ -52,6 +52,10 @@ fn decode(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), AiError> {
 }
 
 impl AiBackend for Fake {
+    fn upscale(&self, _: &[u8], _: &str, _: &dyn Fn() -> bool) -> Result<Vec<u8>, AiError> {
+        Err(AiError::Failed("upscale is not part of these tests".into()))
+    }
+
     fn remove_object(&self, image: &[u8], mask: &[u8], cancel: &dyn Fn() -> bool) -> Result<Vec<u8>, AiError> {
         let (width, height, rgb) = decode(image)?;
         let (_, _, mask) = decode(mask)?;

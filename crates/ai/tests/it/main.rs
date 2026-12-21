@@ -136,6 +136,36 @@ fn config_reads_the_workflow_and_size_keys() {
 }
 
 #[test]
+fn config_reads_the_upscale_keys_and_checks_the_limits() {
+    let cfg = AiConfig::from_toml(
+        "[comfy]\nupscale_model_2x = \"a.pth\"\nupscale_model_4x = \"b.pth\"\nupscale_timeout_secs = 60\n\
+         upscale_max_megapixels_2x = 3.5\nupscale_max_megapixels_4x = 0.5\nupscale_workflow = \"u.json\"\n",
+    )
+    .expect("parse");
+    let c = &cfg.comfy;
+    assert_eq!((c.upscale_model_2x.as_str(), c.upscale_model_4x.as_str(), c.upscale_timeout_secs), ("a.pth", "b.pth", 60));
+    assert_eq!((c.upscale_max_megapixels_2x, c.upscale_max_megapixels_4x), (3.5, 0.5));
+    assert_eq!(c.upscale_workflow.as_deref(), Some("u.json"));
+    let d = AiConfig::default().comfy;
+    assert!(d.upscale_workflow.is_none() && d.inpaint_workflow.is_none(), "built-in or none unless named");
+    assert!(d.upscale_timeout_secs > d.timeout_secs, "an upscale gets longer than the other calls");
+    for bad in ["0", "-1.0", "nan"] {
+        let err = AiConfig::from_toml(&format!("[comfy]\nupscale_max_megapixels_4x = {bad}\n"));
+        assert!(matches!(err, Err(AiError::Config(_))), "{bad}: {err:?}");
+    }
+    let old = AiConfig::from_toml("[comfy]\nupscale_model = \"x.pth\"\n");
+    assert!(matches!(old, Err(AiError::Config(_))), "the single-model key is gone");
+}
+
+#[test]
+fn upscale_workflow_takes_image_and_model() {
+    let wf = serde_json::from_str(include_str!("../../workflows/upscale_api.json")).expect("json");
+    let vars = [("IMAGE", Var::Text("in.png".into())), ("UPSCALE_MODEL", Var::Text("m.pth".into()))];
+    let out = fill(&wf, &vars).expect("fill");
+    assert!(!out.to_string().contains("{{"));
+}
+
+#[test]
 fn remove_lama_workflow_takes_image_and_mask() {
     let wf = serde_json::from_str(include_str!("../../workflows/remove_lama_api.json")).expect("json");
     let vars = [("IMAGE", Var::Text("in.png".into())), ("MASK", Var::Text("mask.png".into()))];
@@ -390,5 +420,63 @@ fn a_cancelled_removal_through_the_trait_sends_nothing() {
     let (endpoint, seen) = fake_comfy(Script { prompt: QUEUED, history: vec![DONE] });
     let backend: std::sync::Arc<dyn AiBackend> = std::sync::Arc::new(client(endpoint));
     assert!(matches!(backend.remove_object(b"I", b"M", &|| true), Err(AiError::Cancelled)));
+    assert!(seen.lock().expect("lock").is_empty());
+}
+
+#[test]
+fn upscale_runs_upload_prompt_history_and_view_with_the_model() {
+    let (endpoint, seen) = fake_comfy(Script { prompt: QUEUED, history: vec!["{}", DONE] });
+    assert_eq!(client(endpoint).upscale(b"IMAGE-BYTES", "x2.pth", &|| false).expect("upscale"), RESULT);
+
+    let seen = seen.lock().expect("lock");
+    let routes: Vec<_> = seen.iter().map(|r| r.line.split(['?', ' ']).nth(1).unwrap_or("")).collect();
+    assert_eq!(routes, ["/upload/image", "/prompt", "/history/job-1", "/history/job-1", "/view"]);
+    assert!(seen[0].contains(b"filename=\"upscale.png\"") && seen[0].contains(b"IMAGE-BYTES"));
+    let prompt: serde_json::Value = serde_json::from_slice(&seen[1].body).expect("json");
+    assert_eq!(prompt["prompt"]["1"]["inputs"]["image"], "photocraft/stored-1.png");
+    assert_eq!(prompt["prompt"]["2"]["inputs"]["model_name"], "x2.pth");
+    assert!(!prompt.to_string().contains("{{"));
+}
+
+#[test]
+fn upscale_has_its_own_deadline_and_reports_it() {
+    let (endpoint, _) = fake_comfy(Script { prompt: QUEUED, history: vec!["{}"] });
+    let mut cfg = AiConfig::default();
+    cfg.comfy.endpoint = endpoint;
+    cfg.comfy.timeout_secs = 100;
+    cfg.comfy.upscale_timeout_secs = 1;
+    let started = Instant::now();
+    let err = ComfyClient::new(&cfg).expect("client").upscale(b"I", "m.pth", &|| false).expect_err("deadline");
+    assert!(matches!(err, AiError::Timeout { secs: 1 }), "{err:?}");
+    assert!(started.elapsed() < Duration::from_secs(50), "it did not wait for timeout_secs");
+}
+
+#[test]
+fn upscale_reads_a_workflow_file_from_the_config_folder_and_names_a_missing_one() {
+    let dir = std::env::temp_dir().join(format!("photocraft-ai-upscale-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("wf")).expect("dirs");
+    std::fs::write(dir.join("wf/up.json"), r#"{"800":{"inputs":{"a":"{{IMAGE}}","b":"{{UPSCALE_MODEL}}"}}}"#).expect("workflow");
+    let (endpoint, seen) = fake_comfy(Script { prompt: QUEUED, history: vec![DONE] });
+    let mut cfg = AiConfig::default();
+    cfg.comfy.endpoint = endpoint;
+    cfg.config_dir = Some(dir.clone());
+    cfg.comfy.upscale_workflow = Some("wf/up.json".into());
+    ComfyClient::new(&cfg).expect("client").upscale(b"I", "m.pth", &|| false).expect("upscale");
+    let seen = seen.lock().expect("lock");
+    let prompt = seen.iter().find(|r| r.line.starts_with("POST /prompt ")).expect("queued");
+    let body: serde_json::Value = serde_json::from_slice(&prompt.body).expect("json");
+    assert_eq!(body["prompt"]["800"]["inputs"]["b"], "m.pth");
+
+    cfg.comfy.upscale_workflow = Some("wf/no-such-file.json".into());
+    let err = ComfyClient::new(&cfg).expect("client").upscale(b"I", "m.pth", &|| false).expect_err("no file");
+    assert!(matches!(&err, AiError::Workflow(m) if m.contains("no-such-file")), "{err:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_cancelled_upscale_sends_nothing() {
+    let (endpoint, seen) = fake_comfy(Script { prompt: QUEUED, history: vec![DONE] });
+    let err = client(endpoint).upscale(b"I", "m.pth", &|| true).expect_err("cancelled");
+    assert!(matches!(err, AiError::Cancelled), "{err:?}");
     assert!(seen.lock().expect("lock").is_empty());
 }
