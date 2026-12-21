@@ -15,12 +15,10 @@ workspace = true
 photocraft-ai = { workspace = true }
 photocraft-algo = { workspace = true }
 photocraft-color = { workspace = true }
+photocraft-compose = { workspace = true }
 photocraft-doc = { workspace = true }
 photocraft-engine-core = { workspace = true }
 photocraft-geom = { workspace = true }
 photocraft-raster = { workspace = true }
 png = "0.18"
 serde_json = { workspace = true }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-photocraft-compose = { workspace = true }

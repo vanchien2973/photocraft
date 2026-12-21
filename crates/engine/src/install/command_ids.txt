@@ -417,6 +417,7 @@ paint.adjustmentBrush
 select.brush
 paint.redEye
 image.imageSize
+ai.upscale
 image.canvasSize
 image.crop
 image.trim

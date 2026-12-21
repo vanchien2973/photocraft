@@ -166,11 +166,11 @@ fn resized(img: Vec<f32>, channels: usize, from: (usize, usize), to: (usize, usi
     if from == to { img } else { resize_bilinear(from.0, from.1, channels, &img, to.0, to.1) }
 }
 
-fn byte(v: f32) -> u8 {
+pub(crate) fn byte(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
-fn backend_error(e: AiError) -> EngineError {
+pub(crate) fn backend_error(e: AiError) -> EngineError {
     match e {
         AiError::Cancelled => EngineError::Cancelled,
         e => EngineError::Other(e.to_string()),

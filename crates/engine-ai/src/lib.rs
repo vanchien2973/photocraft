@@ -12,6 +12,7 @@ mod backend;
 mod cmds;
 mod install;
 mod png_io;
+mod upscale;
 
 pub use backend::{backend, init, max_work_side, set_backend};
 pub use install::{command_tables, install, register, session};

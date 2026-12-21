@@ -3,7 +3,7 @@
 use photocraft_engine_core::{EngineError, Result};
 
 /// Most pixels accepted in a result image.
-const MAX_PIXELS: u64 = 1 << 26;
+pub(crate) const MAX_PIXELS: u64 = 1 << 26;
 
 fn err(e: impl std::fmt::Display) -> EngineError {
     EngineError::Other(format!("PNG: {e}"))

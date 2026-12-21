@@ -1,14 +1,44 @@
 //! The process-wide AI backend and the settings the commands need from `ai.toml`.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
+use photocraft_ai::config::ComfyConfig;
 use photocraft_ai::{AiBackend, AiConfig, AiError, ComfyClient};
 
 static BACKEND: RwLock<Option<Arc<dyn AiBackend>>> = RwLock::new(None);
-/// `max_work_side` of the loaded config; 0 until [`init`] runs.
-static MAX_WORK_SIDE: AtomicU32 = AtomicU32::new(0);
+/// The loaded config's settings; `None` until [`init`] reads a usable one.
+static SETTINGS: RwLock<Option<Settings>> = RwLock::new(None);
+
+/// What the commands read from `[comfy]` in `ai.toml`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Settings {
+    pub max_work_side: u32,
+    pub upscale_model_2x: String,
+    pub upscale_model_4x: String,
+    pub upscale_max_megapixels_2x: f64,
+    pub upscale_max_megapixels_4x: f64,
+}
+
+impl Settings {
+    fn of(c: &ComfyConfig) -> Self {
+        Self {
+            max_work_side: c.max_work_side,
+            upscale_model_2x: c.upscale_model_2x.clone(),
+            upscale_model_4x: c.upscale_model_4x.clone(),
+            upscale_max_megapixels_2x: c.upscale_max_megapixels_2x,
+            upscale_max_megapixels_4x: c.upscale_max_megapixels_4x,
+        }
+    }
+}
+
+/// The settings in force: the loaded ones, else the defaults.
+pub(crate) fn settings() -> Settings {
+    match SETTINGS.read().unwrap_or_else(PoisonError::into_inner).clone() {
+        Some(settings) => settings,
+        None => Settings::of(&ComfyConfig::default()),
+    }
+}
 
 /// Stands in when the configuration is unusable, so every AI command says why instead of running
 /// with settings the user did not choose.
@@ -41,8 +71,7 @@ pub fn init(config_dir: Option<&Path>) {
         Some(file) if !matches!(file.try_exists(), Ok(false)) => AiConfig::load(&file),
         _ => Ok(AiConfig::default()),
     };
-    let side = config.as_ref().map_or(0, |c| c.comfy.max_work_side);
-    MAX_WORK_SIDE.store(side, Ordering::Relaxed);
+    *SETTINGS.write().unwrap_or_else(PoisonError::into_inner) = config.as_ref().ok().map(|c| Settings::of(&c.comfy));
     set_backend(comfy(config));
 }
 
@@ -62,8 +91,5 @@ pub fn backend() -> Arc<dyn AiBackend> {
 
 /// Longest side, in pixels, of the image sent to the backend.
 pub fn max_work_side() -> u32 {
-    match MAX_WORK_SIDE.load(Ordering::Relaxed) {
-        0 => AiConfig::default().comfy.max_work_side,
-        side => side,
-    }
+    settings().max_work_side
 }

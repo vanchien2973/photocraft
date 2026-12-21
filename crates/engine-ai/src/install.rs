@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use photocraft_engine_core::registry::{self, Install, Table};
 use photocraft_engine_core::{Result, Session};
 
-const TABLES: &[Table] = &[("ai_cmds", crate::cmds::specs)];
+const TABLES: &[Table] = &[("ai_cmds", crate::cmds::specs), ("ai_upscale_cmds", crate::upscale::specs)];
 
 /// This crate's command tables.
 pub fn command_tables() -> &'static [Table] {
