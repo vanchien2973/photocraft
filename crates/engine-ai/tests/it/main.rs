@@ -1,4 +1,6 @@
-//! `ai.generativeFill` against a fake backend that paints everything red.
+//! `ai.generativeFill` and `ai.upscale` against a fake backend.
+
+mod upscale;
 
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -25,6 +27,8 @@ enum Behaviour {
     /// Hand the picture back as it came.
     Echo,
     Fail,
+    /// Enlarge the picture by this factor, repeating pixels (what an `upscale` call should do).
+    Nearest(u32),
     /// Report that the call started, wait to be cancelled, report that it saw it.
     UntilCancelled(Sender<&'static str>),
 }
@@ -40,6 +44,25 @@ struct Received {
 struct Fake {
     behaviour: Mutex<Behaviour>,
     received: Mutex<Vec<Received>>,
+    /// The model of each `upscale` call.
+    models: Mutex<Vec<String>>,
+}
+
+impl Fake {
+    fn new(behaviour: Behaviour) -> Arc<Self> {
+        Arc::new(Fake { behaviour: Mutex::new(behaviour), received: Mutex::new(Vec::new()), models: Mutex::new(Vec::new()) })
+    }
+}
+
+/// Report that a call started, wait to be cancelled, report that it saw it.
+fn wait_for_cancel(tx: &Sender<&'static str>, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>, AiError> {
+    let _ = tx.send("started");
+    let give_up = Instant::now() + Duration::from_secs(20);
+    while !cancel() && Instant::now() < give_up {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = tx.send(if cancel() { "cancelled" } else { "never cancelled" });
+    Err(AiError::Cancelled)
 }
 
 fn decode(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), AiError> {
@@ -52,8 +75,17 @@ fn decode(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), AiError> {
 }
 
 impl AiBackend for Fake {
-    fn upscale(&self, _: &[u8], _: &str, _: &dyn Fn() -> bool) -> Result<Vec<u8>, AiError> {
-        Err(AiError::Failed("upscale is not part of these tests".into()))
+    fn upscale(&self, image: &[u8], model: &str, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>, AiError> {
+        let (width, height, rgb) = decode(image)?;
+        self.received.lock().unwrap_or_else(PoisonError::into_inner).push(Received { width, height, rgb: rgb.clone(), mask: Vec::new() });
+        self.models.lock().unwrap_or_else(PoisonError::into_inner).push(model.to_string());
+        match &*self.behaviour.lock().unwrap_or_else(PoisonError::into_inner) {
+            Behaviour::Nearest(k) => Ok(nearest_png(width, height, &rgb, *k)),
+            Behaviour::Echo => Ok(image.to_vec()),
+            Behaviour::Fail => Err(AiError::Failed("the model ran out of memory".into())),
+            Behaviour::UntilCancelled(tx) => wait_for_cancel(tx, cancel),
+            Behaviour::Red => Err(AiError::Failed("this fake does not upscale".into())),
+        }
     }
 
     fn remove_object(&self, image: &[u8], mask: &[u8], cancel: &dyn Fn() -> bool) -> Result<Vec<u8>, AiError> {
@@ -64,17 +96,28 @@ impl AiBackend for Fake {
             Behaviour::Red => Ok(red_png(width, height)),
             Behaviour::Echo => Ok(image.to_vec()),
             Behaviour::Fail => Err(AiError::Failed("the model ran out of memory".into())),
-            Behaviour::UntilCancelled(tx) => {
-                let _ = tx.send("started");
-                let give_up = Instant::now() + Duration::from_secs(20);
-                while !cancel() && Instant::now() < give_up {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                let _ = tx.send(if cancel() { "cancelled" } else { "never cancelled" });
-                Err(AiError::Cancelled)
-            }
+            Behaviour::UntilCancelled(tx) => wait_for_cancel(tx, cancel),
+            Behaviour::Nearest(_) => Err(AiError::Failed("this fake does not remove objects".into())),
         }
     }
+}
+
+/// `rgb` (`w` x `h`) enlarged by `k` as a PNG, each pixel repeated `k` x `k` times.
+fn nearest_png(w: u32, h: u32, rgb: &[u8], k: u32) -> Vec<u8> {
+    let (w, h, k) = (w as usize, h as usize, k as usize);
+    let mut data = Vec::with_capacity(w * h * k * k * 3);
+    for y in 0..h * k {
+        for x in 0..w * k {
+            let at = ((y / k) * w + x / k) * 3;
+            data.extend_from_slice(rgb.get(at..at + 3).unwrap_or(&[0, 0, 0]));
+        }
+    }
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, (w * k) as u32, (h * k) as u32);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header().and_then(|mut writer| writer.write_image_data(&data)).expect("png");
+    out
 }
 
 fn red_png(w: u32, h: u32) -> Vec<u8> {
@@ -89,15 +132,23 @@ fn red_png(w: u32, h: u32) -> Vec<u8> {
 
 /// The backend is process-wide, so tests take turns. `max_work_side` of 0 keeps the default.
 fn with_backend(behaviour: Behaviour, max_work_side: u32) -> (Arc<Fake>, MutexGuard<'static, ()>) {
+    let settings = if max_work_side == 0 { String::new() } else { format!("max_work_side = {max_work_side}\n") };
+    with_settings(behaviour, &settings)
+}
+
+/// [`with_backend`] with these lines under `[comfy]` in an `ai.toml` (none: the defaults).
+fn with_settings(behaviour: Behaviour, comfy_toml: &str) -> (Arc<Fake>, MutexGuard<'static, ()>) {
     static TURN: Mutex<()> = Mutex::new(());
+    static FOLDERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
-    let fake = Arc::new(Fake { behaviour: Mutex::new(behaviour), received: Mutex::new(Vec::new()) });
-    if max_work_side == 0 {
+    let fake = Fake::new(behaviour);
+    if comfy_toml.is_empty() {
         photocraft_engine_ai::init(None);
     } else {
-        let dir = std::env::temp_dir().join(format!("photocraft-engine-ai-{}-{max_work_side}", std::process::id()));
+        let n = FOLDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("photocraft-engine-ai-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
-        std::fs::write(dir.join("ai.toml"), format!("[comfy]\nmax_work_side = {max_work_side}\n")).expect("ai.toml");
+        std::fs::write(dir.join("ai.toml"), format!("[comfy]\n{comfy_toml}")).expect("ai.toml");
         photocraft_engine_ai::init(Some(&dir));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -324,7 +375,7 @@ fn other_colour_modes_keep_their_format_and_show_the_result() {
             assert!(before[c].abs_diff(after[c]) <= 1, "{mode:?}/{depth:?}: channel {c} moved from {before:?} to {after:?}");
         }
 
-        photocraft_engine_ai::set_backend(Arc::new(Fake { behaviour: Mutex::new(Behaviour::Red), received: Mutex::new(Vec::new()) }));
+        photocraft_engine_ai::set_backend(Fake::new(Behaviour::Red));
         s.execute("edit.undo", json!({})).expect("undo");
         let out = s.execute("ai.generativeFill", json!({})).expect("red");
         let (_, result) = new_layer(&s, &out);
