@@ -99,13 +99,15 @@ Quy ước có sẵn: `CommandSpec { id, label, menu, shortcut, params, enabled,
 - `enabled`: có document có pixel
 - `params`:
   ```text
-  {"scale":2|4=2, "model":string? (tên file trong models/upscale_models, mặc định theo config),
-   "keepSize":bool=false (true = upscale rồi thu về kích thước cũ để làm nét),
-   "maxSide":px=12000}
-   → {"document": id, "width", "height"}
+  {"scale":2|4=2,
+   "area":"auto|selection|document"="auto" (auto: vùng bao của vùng chọn nếu có, không thì cả ảnh)}
+   → {"document": index, "name", "width", "height", "scale", "model"}
   ```
-- Tạo **tài liệu mới** từ ảnh đã gộp (flatten bản sao), không sửa tài liệu gốc. `keepSize: true` thì thay bằng layer mới trong tài liệu hiện tại.
-- Từ chối khi `width*scale` hoặc `height*scale` vượt `maxSide`.
+- Model lấy từ config theo `scale`: `upscale_model_2x` hoặc `upscale_model_4x` (không có tham số `model`).
+- Gộp mọi layer của vùng đó lên **nền trắng** (RGB 8-bit), gửi ComfyUI, rồi mở kết quả thành **tài liệu mới** `<tên gốc> @2x` (RGB 8-bit, một layer `Background`, chưa lưu). Tài liệu gốc không bị sửa. Tài liệu CMYK cho ra tài liệu RGB, màu hiển thị giữ nguyên (lệch ≤ 1). Không có `keepSize`.
+- Từ chối **trước khi chạy** khi vùng vượt `upscale_max_megapixels_2x` / `upscale_max_megapixels_4x` (hoặc giới hạn của bộ dựng ảnh), báo số MP và gợi ý chọn vùng nhỏ hơn hoặc dùng `scale` 2.
+- Báo lỗi nếu ảnh ComfyUI trả về không đúng kích thước vùng × `scale` (thường do model không phải model 2x/4x tương ứng).
+- Chạy như job nền với `jobs::run`, `lock_document = false` (chỉ đọc tài liệu gốc); hủy job thì không có tài liệu mới. ComfyUI vẫn chạy nốt việc đang làm.
 
 ### `ai.scoreImage`
 
@@ -153,11 +155,18 @@ File `ai.toml` trong thư mục cấu hình của app (cạnh `config.toml`), kh
 endpoint = "http://127.0.0.1:8188"
 allow_remote = false                 # true mới cho phép endpoint ngoài loopback (GPU thuê)
 timeout_secs = 300                   # GPU tích hợp chậm
-remove_workflow = "workflows/remove_lama_api.json"
-inpaint_workflow = "workflows/inpaint_sd15_api.json"
-upscale_workflow = "workflows/upscale_api.json"
-upscale_model = "RealESRGAN_x4plus.pth"
-max_work_side = 768                  # cạnh dài tối đa ảnh gửi cho SD 1.5
+# Bỏ trống = dùng workflow nhúng sẵn. Đường dẫn tương đối tính theo thư mục chứa ai.toml.
+# remove_workflow = "workflows/remove_lama_api.json"
+# upscale_workflow = "workflows/upscale_api.json"
+# inpaint_workflow = "workflows/inpaint_sd15_api.json"   # chưa có workflow nhúng
+max_work_side = 768                  # cạnh dài tối đa ảnh gửi đi (ai.generativeFill)
+
+# ai.upscale: model (tên file trong ComfyUI models/upscale_models), thời gian và giới hạn ảnh đầu vào
+upscale_model_2x = "RealESRGAN_x2plus.pth"
+upscale_model_4x = "RealESRGAN_x4plus.pth"
+upscale_timeout_secs = 900           # upscale lâu hơn các lệnh khác
+upscale_max_megapixels_2x = 2.0      # ảnh đầu vào tối đa khi scale = 2
+upscale_max_megapixels_4x = 1.0      # ảnh đầu vào tối đa khi scale = 4
 
 [score]
 enabled = true
