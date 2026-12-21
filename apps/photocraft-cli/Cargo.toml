@@ -35,6 +35,7 @@ photocraft-automation = { path = "../../crates/automation" }
 craft = { workspace = true, features = ["automation-agents"] }
 photocraft-doc = { workspace = true }
 photocraft-engine = { workspace = true }
+photocraft-engine-ai = { workspace = true }
 photocraft-io = { workspace = true, features = ["pdf-editable"] }
 photocraft-raster = { workspace = true }
 photocraft-format = { path = "../../crates/format" }

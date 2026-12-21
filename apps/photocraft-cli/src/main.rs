@@ -6,6 +6,8 @@ fn main() {
     // The git commit of a dev build's checkout, for `--version` (build.rs, #5247). Before `run`:
     // clap reads the version string once.
     photocraft_engine::build_info::set_checkout(option_env!("PHOTOCRAFT_CHECKOUT_SHA"));
+    // `ai.toml` sits next to the app's settings; without it the AI commands use a local ComfyUI.
+    photocraft_engine_ai::init(photocraft_automation::app_dirs::from_env().dir.as_deref());
     // `args_os`, not `args`: a non-Unicode argument (a Latin-1 file name on Linux) must reach clap,
     // not panic before anything is printed (issue #1108).
     let code = photocraft_cli::run(std::env::args_os().skip(1), &mut std::io::stdout(), &mut std::io::stderr());
