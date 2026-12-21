@@ -133,7 +133,7 @@ todo = "warn"
 # Every cl command selects these packages: each brings features the others lack, so a command that drops one
 # builds a second copy of egui, photocraft-io or craft-affinity and of everything above them.
 selection = [
-    "photocraft-ui-egui", "photocraft-engine", "photocraft-engine-core", "photocraft-engine-paint", "photocraft-engine-vector", "photocraft", "photocraft-algo", "photocraft-automation",
+    "photocraft-ui-egui", "photocraft-engine", "photocraft-engine-core", "photocraft-engine-paint", "photocraft-engine-vector", "photocraft-engine-ai", "photocraft-ai", "photocraft", "photocraft-algo", "photocraft-automation",
     "photocraft-text", "photocraft-cli", "photocraft-paint", "photocraft-io", "photocraft-gpu",
 ]
 # Crates whose new builds cl names after a command, besides the framework's.
@@ -193,6 +193,8 @@ opt-level = 0
 # (measured against crates the setting doesn't touch). Its pixel-heavy neighbours (algo) stay at
 # the dev profile's 1.
 [profile.test.package.photocraft-engine]
+opt-level = 0
+[profile.test.package.photocraft-engine-ai]
 opt-level = 0
 [profile.test.package.photocraft-engine-core]
 opt-level = 0

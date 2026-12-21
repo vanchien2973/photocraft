@@ -6868,6 +6868,7 @@ dependencies = [
  "photocraft-color",
  "photocraft-compose",
  "photocraft-doc",
+ "photocraft-engine-ai",
  "photocraft-engine-core",
  "photocraft-engine-paint",
  "photocraft-engine-vector",

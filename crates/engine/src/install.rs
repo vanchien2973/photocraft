@@ -11,8 +11,16 @@ use crate::Result;
 const ORDER: &str = include_str!("install/command_ids.txt");
 
 /// Every engine crate's command tables, core first, then the crates above it.
-fn crate_tables() -> [&'static [Table]; 3] {
-    [photocraft_engine_core::command_tables(), photocraft_engine_paint::command_tables(), photocraft_engine_vector::command_tables()]
+fn crate_tables() -> [&'static [Table]; 4] {
+    [photocraft_engine_core::command_tables(), photocraft_engine_paint::command_tables(), photocraft_engine_vector::command_tables(), ai_tables()]
+}
+
+/// The AI commands' tables; the web build has none.
+fn ai_tables() -> &'static [Table] {
+    #[cfg(not(target_arch = "wasm32"))]
+    return photocraft_engine_ai::command_tables();
+    #[cfg(target_arch = "wasm32")]
+    return &[];
 }
 
 /// Install every engine command for this process. Later calls return the first call's result.
@@ -29,6 +37,8 @@ pub fn install() -> Result<()> {
             photocraft_engine_core::register(&mut install);
             photocraft_engine_paint::register(&mut install);
             photocraft_engine_vector::register(&mut install);
+            #[cfg(not(target_arch = "wasm32"))]
+            photocraft_engine_ai::register(&mut install);
             registry::install(install)
         })
         .clone()

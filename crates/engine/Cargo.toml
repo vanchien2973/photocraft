@@ -22,6 +22,10 @@ photocraft-engine-core = { workspace = true }
 photocraft-engine-paint = { workspace = true }
 photocraft-engine-vector = { workspace = true }
 
+# The local AI commands: native only, the web build has no local backend.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+photocraft-engine-ai = { workspace = true }
+
 # What tests/ and examples/ use.
 [dev-dependencies]
 craft-affinity = { workspace = true, features = ["synth"] }
