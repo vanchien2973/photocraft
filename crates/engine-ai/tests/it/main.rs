@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use photocraft_ai::{AiBackend, AiError};
+use photocraft_ai::{AiBackend, AiError, InpaintParams};
 use photocraft_color::{ColorMode, PixelFormat, SampleType};
 use photocraft_doc::{Document, Layer, LayerId};
 use photocraft_engine_core::jobs::Started;
@@ -86,6 +86,10 @@ impl AiBackend for Fake {
             Behaviour::UntilCancelled(tx) => wait_for_cancel(tx, cancel),
             Behaviour::Red => Err(AiError::Failed("this fake does not upscale".into())),
         }
+    }
+
+    fn inpaint(&self, _: &[u8], _: &[u8], _: &InpaintParams, _: &dyn Fn() -> bool) -> Result<Vec<u8>, AiError> {
+        Err(AiError::Failed("this fake does not inpaint".into()))
     }
 
     fn remove_object(&self, image: &[u8], mask: &[u8], cancel: &dyn Fn() -> bool) -> Result<Vec<u8>, AiError> {

@@ -9,7 +9,7 @@ pub mod comfy;
 pub mod config;
 pub mod error;
 
-pub use backend::AiBackend;
+pub use backend::{AiBackend, InpaintParams};
 pub use comfy::ComfyClient;
 pub use config::AiConfig;
 pub use error::AiError;

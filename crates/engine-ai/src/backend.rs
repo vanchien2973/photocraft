@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use photocraft_ai::config::ComfyConfig;
-use photocraft_ai::{AiBackend, AiConfig, AiError, ComfyClient};
+use photocraft_ai::{AiBackend, AiConfig, AiError, ComfyClient, InpaintParams};
 
 static BACKEND: RwLock<Option<Arc<dyn AiBackend>>> = RwLock::new(None);
 /// The loaded config's settings; `None` until [`init`] reads a usable one.
@@ -46,6 +46,10 @@ struct Misconfigured(String);
 
 impl AiBackend for Misconfigured {
     fn remove_object(&self, _: &[u8], _: &[u8], _: &dyn Fn() -> bool) -> Result<Vec<u8>, AiError> {
+        Err(AiError::Config(self.0.clone()))
+    }
+
+    fn inpaint(&self, _: &[u8], _: &[u8], _: &InpaintParams, _: &dyn Fn() -> bool) -> Result<Vec<u8>, AiError> {
         Err(AiError::Config(self.0.clone()))
     }
 

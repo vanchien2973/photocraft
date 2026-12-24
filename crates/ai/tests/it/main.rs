@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use photocraft_ai::comfy::ImageRef;
 use photocraft_ai::comfy::workflow::{Var, fill};
-use photocraft_ai::{AiBackend, AiConfig, AiError, ComfyClient};
+use photocraft_ai::{AiBackend, AiConfig, AiError, ComfyClient, InpaintParams};
 
 /// Serve one canned HTTP response on a loopback port; returns the endpoint.
 fn serve_once(response: &'static str) -> String {
@@ -110,6 +110,15 @@ fn workflow_fill_does_not_modify_its_input() {
     assert_eq!(wf, sample());
 }
 
+/// A prompt is free text: braces in it are not placeholders.
+#[test]
+fn workflow_fill_leaves_braces_in_a_value_alone() {
+    let mut vars = all_vars();
+    vars[2] = ("PROMPT", Var::Text("{{MASK}} {{cat|dog}".into()));
+    let out = fill(&sample(), &vars).expect("fill");
+    assert_eq!(out["2"]["inputs"]["text"], "a photo of {{MASK}} {{cat|dog}, sharp");
+}
+
 #[test]
 fn config_rejects_userinfo_trick() {
     for endpoint in ["http://127.0.0.1:80@example.com", "http://localhost@example.com:8188", "http://user@127.0.0.1:8188"] {
@@ -147,7 +156,7 @@ fn config_reads_the_upscale_keys_and_checks_the_limits() {
     assert_eq!((c.upscale_max_megapixels_2x, c.upscale_max_megapixels_4x), (3.5, 0.5));
     assert_eq!(c.upscale_workflow.as_deref(), Some("u.json"));
     let d = AiConfig::default().comfy;
-    assert!(d.upscale_workflow.is_none() && d.inpaint_workflow.is_none(), "built-in or none unless named");
+    assert!(d.upscale_workflow.is_none() && d.inpaint_workflow.is_none(), "built-in unless named");
     assert!(d.upscale_timeout_secs > d.timeout_secs, "an upscale gets longer than the other calls");
     for bad in ["0", "-1.0", "nan"] {
         let err = AiConfig::from_toml(&format!("[comfy]\nupscale_max_megapixels_4x = {bad}\n"));
@@ -155,6 +164,21 @@ fn config_reads_the_upscale_keys_and_checks_the_limits() {
     }
     let old = AiConfig::from_toml("[comfy]\nupscale_model = \"x.pth\"\n");
     assert!(matches!(old, Err(AiError::Config(_))), "the single-model key is gone");
+}
+
+#[test]
+fn config_reads_the_inpaint_keys_and_checks_the_size() {
+    let cfg = AiConfig::from_toml(
+        "[comfy]\ninpaint_workflow = \"i.json\"\ninpaint_checkpoint = \"c.safetensors\"\ninpaint_negative = \"\"\ninpaint_work_side = 768\n",
+    )
+    .expect("parse")
+    .comfy;
+    assert_eq!((cfg.inpaint_workflow.as_deref(), cfg.inpaint_checkpoint.as_str()), (Some("i.json"), "c.safetensors"));
+    assert_eq!((cfg.inpaint_negative.as_str(), cfg.inpaint_work_side), ("", 768));
+    for bad in ["0", "63", "4096"] {
+        let err = AiConfig::from_toml(&format!("[comfy]\ninpaint_work_side = {bad}\n"));
+        assert!(matches!(err, Err(AiError::Config(_))), "{bad}: {err:?}");
+    }
 }
 
 #[test]
@@ -436,6 +460,47 @@ fn upscale_runs_upload_prompt_history_and_view_with_the_model() {
     assert_eq!(prompt["prompt"]["1"]["inputs"]["image"], "photocraft/stored-1.png");
     assert_eq!(prompt["prompt"]["2"]["inputs"]["model_name"], "x2.pth");
     assert!(!prompt.to_string().contains("{{"));
+}
+
+fn params(seed: u64) -> InpaintParams {
+    InpaintParams { checkpoint: "c.ckpt".into(), prompt: "a \"red\" door".into(), negative: "blur".into(), seed }
+}
+
+/// The built-in workflow, with a seed no `i64` holds: it must arrive as that number.
+#[test]
+fn inpaint_runs_the_built_in_workflow_with_the_seed_as_a_number() {
+    let (endpoint, seen) = fake_comfy(Script { prompt: QUEUED, history: vec!["{}", DONE] });
+    let out = client(endpoint).inpaint(b"IMAGE-BYTES", b"MASK-BYTES", &params(u64::MAX), &|| false).expect("inpaint");
+    assert_eq!(out, RESULT);
+
+    let seen = seen.lock().expect("lock");
+    let routes: Vec<_> = seen.iter().map(|r| r.line.split(['?', ' ']).nth(1).unwrap_or("")).collect();
+    assert_eq!(routes, ["/upload/image", "/upload/image", "/prompt", "/history/job-1", "/history/job-1", "/view"]);
+    assert!(seen[0].contains(b"filename=\"inpaint_image.png\"") && seen[0].contains(b"IMAGE-BYTES"));
+    assert!(seen[1].contains(b"filename=\"inpaint_mask.png\"") && seen[1].contains(b"MASK-BYTES"));
+    let prompt: serde_json::Value = serde_json::from_slice(&seen[2].body).expect("json");
+    let nodes = prompt["prompt"].as_object().expect("nodes");
+    let inputs = |class: &str| nodes.values().filter(|n| n["class_type"] == class).map(|n| &n["inputs"]).collect::<Vec<_>>();
+    assert_eq!(inputs("LoadImage")[0]["image"], "photocraft/stored-1.png");
+    assert_eq!(inputs("LoadImageMask")[0]["image"], "photocraft/stored-2.png");
+    assert_eq!(inputs("CheckpointLoaderSimple")[0]["ckpt_name"], "c.ckpt");
+    let sampler = inputs("KSampler")[0];
+    assert_eq!(sampler["seed"].as_u64(), Some(u64::MAX), "{}", sampler["seed"]);
+    let text = |link: &str| &nodes[sampler[link][0].as_str().expect("link")]["inputs"]["text"];
+    assert_eq!((text("positive"), text("negative")), (&"a \"red\" door".into(), &"blur".into()));
+}
+
+#[test]
+fn inpaint_stops_at_the_configured_timeout_and_sends_nothing_once_cancelled() {
+    let (endpoint, seen) = fake_comfy(Script { prompt: QUEUED, history: vec!["{}"] });
+    let mut cfg = AiConfig::default();
+    cfg.comfy.endpoint = endpoint;
+    cfg.comfy.timeout_secs = 1;
+    let client = ComfyClient::new(&cfg).expect("client");
+    assert!(matches!(client.inpaint(b"I", b"M", &params(1), &|| true), Err(AiError::Cancelled)));
+    assert!(seen.lock().expect("lock").is_empty());
+    let err = client.inpaint(b"I", b"M", &params(1), &|| false).expect_err("deadline");
+    assert!(matches!(err, AiError::Timeout { secs: 1 }), "{err:?}");
 }
 
 #[test]

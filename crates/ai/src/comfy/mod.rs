@@ -10,11 +10,13 @@ use ureq::http::Response;
 use ureq::{Agent, Body};
 
 use crate::config::AiConfig;
-use crate::{AiBackend, AiError};
+use crate::{AiBackend, AiError, InpaintParams};
 use workflow::Var;
 
 /// The LaMa workflow used when `ai.toml` names none.
 const REMOVE_WORKFLOW: &str = include_str!("../../workflows/remove_lama_api.json");
+/// The inpaint workflow used when `ai.toml` names none.
+const INPAINT_WORKFLOW: &str = include_str!("../../workflows/inpaint_sd15_api.json");
 /// The upscale workflow used when `ai.toml` names none.
 const UPSCALE_WORKFLOW: &str = include_str!("../../workflows/upscale_api.json");
 /// ComfyUI input subfolder for uploads, so they stay apart from the user's own inputs.
@@ -43,6 +45,8 @@ pub struct ComfyClient {
     /// `None`: the built-in workflow.
     remove_workflow: Option<PathBuf>,
     /// `None`: the built-in workflow.
+    inpaint_workflow: Option<PathBuf>,
+    /// `None`: the built-in workflow.
     upscale_workflow: Option<PathBuf>,
 }
 
@@ -63,6 +67,7 @@ impl ComfyClient {
             upscale_timeout: cfg.upscale_timeout(),
             client_id: format!("photocraft-{:x}-{nanos:x}", std::process::id()),
             remove_workflow: workflow_path(cfg.remove_workflow.as_deref(), config),
+            inpaint_workflow: workflow_path(cfg.inpaint_workflow.as_deref(), config),
             upscale_workflow: workflow_path(cfg.upscale_workflow.as_deref(), config),
         })
     }
@@ -88,6 +93,10 @@ impl ComfyClient {
 
     fn remove_template(&self) -> Result<Value, AiError> {
         Self::template(self.remove_workflow.as_ref(), REMOVE_WORKFLOW, "workflow LaMa có sẵn")
+    }
+
+    fn inpaint_template(&self) -> Result<Value, AiError> {
+        Self::template(self.inpaint_workflow.as_ref(), INPAINT_WORKFLOW, "workflow inpaint có sẵn")
     }
 
     fn upscale_template(&self) -> Result<Value, AiError> {
@@ -234,6 +243,29 @@ impl AiBackend for ComfyClient {
         let mask = self.upload(mask_png, "mask.png", deadline)?;
         let filled = workflow::fill(&template, &[("IMAGE", Var::Text(image)), ("MASK", Var::Text(mask))])?;
         let prompt_id = self.queue(&filled, deadline)?;
+        let results = self.wait(&prompt_id, deadline, cancel)?;
+        let first = results.first().ok_or_else(|| AiError::Reply("workflow chạy xong nhưng không có ảnh".into()))?;
+        self.download(first)
+    }
+
+    /// Run the `inpaint_workflow`. The whole run shares one `timeout_secs` deadline.
+    fn inpaint(&self, image_png: &[u8], mask_png: &[u8], params: &InpaintParams, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>, AiError> {
+        if cancel() {
+            return Err(AiError::Cancelled);
+        }
+        let deadline = Instant::now() + self.timeout;
+        let template = self.inpaint_template()?;
+        let image = self.upload(image_png, "inpaint_image.png", deadline)?;
+        let mask = self.upload(mask_png, "inpaint_mask.png", deadline)?;
+        let vars = [
+            ("IMAGE", Var::Text(image)),
+            ("MASK", Var::Text(mask)),
+            ("CHECKPOINT", Var::Text(params.checkpoint.clone())),
+            ("PROMPT", Var::Text(params.prompt.clone())),
+            ("NEGATIVE", Var::Text(params.negative.clone())),
+            ("SEED", Var::Int(params.seed)),
+        ];
+        let prompt_id = self.queue(&workflow::fill(&template, &vars)?, deadline)?;
         let results = self.wait(&prompt_id, deadline, cancel)?;
         let first = results.first().ok_or_else(|| AiError::Reply("workflow chạy xong nhưng không có ảnh".into()))?;
         self.download(first)

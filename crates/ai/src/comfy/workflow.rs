@@ -10,13 +10,15 @@ pub enum Var {
     /// Replaces the placeholder text; inside a longer string it is spliced in.
     Text(String),
     /// Replaces a string that is exactly the placeholder with a JSON number.
-    Int(i64),
+    Int(u64),
 }
 
 /// Return a copy of `workflow` with every `{{NAME}}` replaced from `vars` (names without braces).
 ///
 /// Fails when a supplied variable never appears, when an `Int` sits inside a longer string,
-/// or when any `{{` is left over, so a half-filled workflow is never sent to ComfyUI.
+/// or when the workflow has a placeholder `vars` does not name, so a half-filled workflow is never
+/// sent to ComfyUI. Only the workflow's own text is searched: a value may contain `{{` (a prompt
+/// is free text) and is used as it is.
 pub fn fill(workflow: &Value, vars: &[(&str, Var)]) -> Result<Value, AiError> {
     let mut out = workflow.clone();
     let mut used = vec![false; vars.len()];
@@ -24,37 +26,14 @@ pub fn fill(workflow: &Value, vars: &[(&str, Var)]) -> Result<Value, AiError> {
     if let Some(i) = used.iter().position(|u| !u) {
         return Err(AiError::Workflow(format!("workflow thiếu placeholder {{{{{}}}}}", vars[i].0)));
     }
-    if let Some(left) = find_left_over(&out) {
-        return Err(AiError::Workflow(format!("placeholder chưa được điền: {left}")));
-    }
     Ok(out)
-}
-
-fn token(name: &str) -> String {
-    format!("{{{{{name}}}}}")
 }
 
 fn replace(v: &mut Value, vars: &[(&str, Var)], used: &mut [bool]) -> Result<(), AiError> {
     match v {
         Value::String(s) => {
-            for (i, (name, var)) in vars.iter().enumerate() {
-                let tok = token(name);
-                if !s.contains(&tok) {
-                    continue;
-                }
-                used[i] = true;
-                match var {
-                    Var::Text(t) => *s = s.replace(&tok, t),
-                    Var::Int(n) if *s == tok => {
-                        *v = Value::from(*n);
-                        return Ok(());
-                    }
-                    Var::Int(_) => {
-                        return Err(AiError::Workflow(format!(
-                            "{tok} là số nên phải đứng riêng một giá trị"
-                        )));
-                    }
-                }
+            if let Some(filled) = replace_text(s, vars, used)? {
+                *v = filled;
             }
             Ok(())
         }
@@ -64,11 +43,29 @@ fn replace(v: &mut Value, vars: &[(&str, Var)], used: &mut [bool]) -> Result<(),
     }
 }
 
-fn find_left_over(v: &Value) -> Option<String> {
-    match v {
-        Value::String(s) => s.contains("{{").then(|| s.clone()),
-        Value::Array(a) => a.iter().find_map(find_left_over),
-        Value::Object(m) => m.values().find_map(find_left_over),
-        _ => None,
+/// `text` with its placeholders replaced, in one pass; `None` when it has none.
+fn replace_text(text: &str, vars: &[(&str, Var)], used: &mut [bool]) -> Result<Option<Value>, AiError> {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((before, tail)) = rest.split_once("{{") {
+        let known = tail.split_once("}}").and_then(|(name, after)| Some((vars.iter().position(|(n, _)| *n == name)?, after)));
+        let Some((i, after)) = known else {
+            return Err(AiError::Workflow(format!("placeholder chưa được điền: {text}")));
+        };
+        used[i] = true;
+        out.push_str(before);
+        match &vars[i].1 {
+            Var::Text(t) => out.push_str(t),
+            Var::Int(n) if before.is_empty() && after.is_empty() && out.is_empty() => return Ok(Some(Value::from(*n))),
+            Var::Int(_) => {
+                return Err(AiError::Workflow(format!("{{{{{}}}}} là số nên phải đứng riêng một giá trị", vars[i].0)));
+            }
+        }
+        rest = after;
     }
+    if rest.len() == text.len() {
+        return Ok(None);
+    }
+    out.push_str(rest);
+    Ok(Some(Value::String(out)))
 }

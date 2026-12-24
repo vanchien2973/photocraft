@@ -19,9 +19,15 @@ pub struct ComfyConfig {
     pub max_work_side: u32,
     /// Time allowed for one request, in seconds.
     pub timeout_secs: u64,
-    /// Inpaint workflow (ComfyUI "Export (API)" JSON); `None`: none yet, so no built-in one.
-    /// A relative path is read from the folder of `ai.toml`.
+    /// Inpaint workflow (ComfyUI "Export (API)" JSON); `None` uses the built-in one. A relative
+    /// path is read from the folder of `ai.toml`.
     pub inpaint_workflow: Option<String>,
+    /// Checkpoint file (in ComfyUI's `models/checkpoints`) for inpainting.
+    pub inpaint_checkpoint: String,
+    /// What inpainting keeps out of the picture unless the call says otherwise.
+    pub inpaint_negative: String,
+    /// Longest side, in pixels, of the image sent to be inpainted; smaller areas are enlarged to it.
+    pub inpaint_work_side: u32,
     /// Object-removal (LaMa) workflow file; `None` uses the built-in one. A relative path is
     /// read from the folder of `ai.toml`.
     pub remove_workflow: Option<String>,
@@ -48,6 +54,9 @@ impl Default for ComfyConfig {
             max_work_side: 768,
             timeout_secs: 300,
             inpaint_workflow: None,
+            inpaint_checkpoint: "sd-v1-5-inpainting.ckpt".into(),
+            inpaint_negative: "blurry, lowres, deformed, watermark, text".into(),
+            inpaint_work_side: 512,
             remove_workflow: None,
             upscale_workflow: None,
             upscale_model_2x: "RealESRGAN_x2plus.pth".into(),
@@ -106,6 +115,10 @@ impl ComfyConfig {
             if !(value.is_finite() && value > 0.0) {
                 return Err(AiError::Config(format!("{key} phải là số dương: {value}")));
             }
+        }
+        // Below 64 px the model has next to nothing to work on; above 2048 it runs out of memory.
+        if !(64..=2048).contains(&self.inpaint_work_side) {
+            return Err(AiError::Config(format!("inpaint_work_side phải từ 64 đến 2048: {}", self.inpaint_work_side)));
         }
         let rest = self
             .endpoint
