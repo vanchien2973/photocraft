@@ -121,6 +121,17 @@ fn a_picture_of_the_wrong_size_is_an_error_and_no_document_is_opened() {
 }
 
 #[test]
+fn a_model_made_for_another_scale_is_named_with_both_scales() {
+    let (_, _turn) = with_backend(Behaviour::Nearest(4), 0);
+    let mut s = two_colour_document();
+
+    let err = s.execute("ai.upscale", json!({"scale": 2})).expect_err("a 4x model for 2x").to_string();
+
+    assert!(err.contains("RealESRGAN_x2plus.pth") && err.contains("a 4x picture") && err.contains("configured for 2x"), "{err}");
+    assert_eq!(documents(&s), 1);
+}
+
+#[test]
 fn a_backend_error_is_reported_and_no_document_is_opened() {
     let (_, _turn) = with_backend(Behaviour::Fail, 0);
     let mut s = two_colour_document();

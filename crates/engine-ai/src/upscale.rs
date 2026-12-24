@@ -22,7 +22,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
         "AI Upscale…",
         ["Image"],
         None,
-        r#"{"scale":2|4=2,"area":"auto|selection|document"="auto"}"#,
+        r#"{"scale":2|4=2,"area":"auto|selection|document"="auto" (auto: the selection's bounds, or the whole picture without a selection)} → {"document":index,"name","width","height","scale","model"} (a background job; opens the enlarged picture as a new, unsaved document and leaves this one alone. Transparency is not kept: the layers are flattened onto white. The new document is always RGB, 8 bits per channel, also from a CMYK or 16-bit one. An area over the megapixel limit for the scale in ai.toml is refused: select a smaller part, or use scale 2)"#,
         enabled,
         run
     )]
@@ -152,12 +152,28 @@ fn upscale(r: &Request, ctx: &JobCtx) -> Result<Upscaled> {
     let (aw, ah, rgb) = crate::png_io::decode_rgb(&answer)?;
     let (ew, eh) = (w as usize * r.scale as usize, h as usize * r.scale as usize);
     if (aw, ah) != (ew, eh) {
-        return Err(EngineError::Other(format!(
-            "ComfyUI returned a {aw} x {ah} px picture, but a {}x upscale of {w} x {h} px is {ew} x {eh} px; is \"{}\" a {}x model?",
-            r.scale, r.model, r.scale
-        )));
+        return Err(EngineError::Other(wrong_size(r, (w as usize, h as usize), (aw, ah))));
     }
     Ok(Upscaled { name: r.name.clone(), width: ew as u32, height: eh as u32, scale: r.scale, model: r.model.clone(), rgb })
+}
+
+/// Why a picture of `got` pixels is not the upscale of `sent` that was asked for. A whole factor
+/// means `ai.toml` names a model made for another scale, so the message says which.
+fn wrong_size(r: &Request, sent: (usize, usize), got: (usize, usize)) -> String {
+    let (model, scale) = (&r.model, r.scale);
+    let (w, h) = sent;
+    let (aw, ah) = got;
+    let factor = aw.checked_div(w).filter(|f| (w * f, h * f) == got);
+    let returned = match factor {
+        Some(f) => format!("a {f}x picture"),
+        None => "a picture of another size".to_string(),
+    };
+    format!(
+        "the model \"{model}\" returned {returned} ({aw} x {ah} px from {w} x {h} px), but it is configured for {scale}x ({} x {} px); \
+         set upscale_model_{scale}x in ai.toml to a {scale}x model",
+        w * scale as usize,
+        h * scale as usize
+    )
 }
 
 /// The job's apply step: the picture as a new RGB document, opened and made current. As
