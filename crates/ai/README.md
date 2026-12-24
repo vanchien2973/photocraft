@@ -9,7 +9,7 @@ Thêm 3 lệnh AI chạy local, dùng được từ menu, `photocraft-cli` và M
 | Lệnh | Việc | Backend |
 | --- | --- | --- |
 | `ai.generativeFill` | Xóa vật thể, thay nền, vẽ thêm trong vùng chọn | ComfyUI: LaMa (xóa vật thể) hoặc SD 1.5 inpaint (vẽ theo prompt) |
-| `ai.upscale` | Làm nét / tăng độ phân giải 2x, 4x | ComfyUI (Real-ESRGAN) |
+| `ai.upscale` | Tăng độ phân giải 2x, 4x | ComfyUI (Real-ESRGAN) |
 | `ai.scoreImage` | Chấm điểm thẩm mỹ 1–10, tự chọn biến thể đẹp nhất | ONNX Runtime (CLIP + MLP), DirectML hoặc CPU |
 
 Không nằm trong phạm vi: panel chat trong app (dùng Claude Desktop), cloud API, bản web/WASM.
@@ -104,9 +104,9 @@ Quy ước có sẵn: `CommandSpec { id, label, menu, shortcut, params, enabled,
    → {"document": index, "name", "width", "height", "scale", "model"}
   ```
 - Model lấy từ config theo `scale`: `upscale_model_2x` hoặc `upscale_model_4x` (không có tham số `model`).
-- Gộp mọi layer của vùng đó lên **nền trắng** (RGB 8-bit), gửi ComfyUI, rồi mở kết quả thành **tài liệu mới** `<tên gốc> @2x` (RGB 8-bit, một layer `Background`, chưa lưu). Tài liệu gốc không bị sửa. Tài liệu CMYK cho ra tài liệu RGB, màu hiển thị giữ nguyên (lệch ≤ 1). Không có `keepSize`.
+- Gộp mọi layer của vùng đó lên **nền trắng** (RGB 8-bit), gửi ComfyUI, rồi mở kết quả thành **tài liệu mới** `<tên gốc> @2x` (RGB 8-bit, một layer `Background`, chưa lưu). Độ trong suốt không được giữ. Tài liệu gốc không bị sửa. Tài liệu CMYK cho ra tài liệu RGB, màu hiển thị giữ nguyên (lệch ≤ 1). Không có `keepSize`.
 - Từ chối **trước khi chạy** khi vùng vượt `upscale_max_megapixels_2x` / `upscale_max_megapixels_4x` (hoặc giới hạn của bộ dựng ảnh), báo số MP và gợi ý chọn vùng nhỏ hơn hoặc dùng `scale` 2.
-- Báo lỗi nếu ảnh ComfyUI trả về không đúng kích thước vùng × `scale` (thường do model không phải model 2x/4x tương ứng).
+- Báo lỗi nếu ảnh ComfyUI trả về không đúng kích thước vùng × `scale` (thường do model không phải model 2x/4x tương ứng; thông báo nêu tên model, mức phóng thực tế và mức đã cấu hình).
 - Chạy như job nền với `jobs::run`, `lock_document = false` (chỉ đọc tài liệu gốc); hủy job thì không có tài liệu mới. ComfyUI vẫn chạy nốt việc đang làm.
 
 ### `ai.scoreImage`
@@ -133,17 +133,17 @@ impl ComfyClient {
     fn wait(&self, prompt_id: &str) -> Result<Vec<ImageRef>, AiError>; // poll GET /history/{id} mỗi 500 ms tới timeout
     fn download(&self, r: &ImageRef) -> Result<Vec<u8>, AiError>;     // GET /view?filename&subfolder&type
     pub fn inpaint(&self, img: &[u8], mask: &[u8], p: &InpaintParams) -> Result<Vec<u8>, AiError>;
-    pub fn upscale(&self, img: &[u8], p: &UpscaleParams) -> Result<Vec<u8>, AiError>;
+    fn upscale(&self, image_png: &[u8], model: &str, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>, AiError>; // AiBackend
 }
 ```
 
 ### Workflow mẫu
 
 - Dựng trong ComfyUI, bấm **Export (API)**, lưu vào `workflows/`.
-- Thay giá trị cần điền bằng placeholder dạng chuỗi: `"{{IMAGE}}"`, `"{{MASK}}"`, `"{{PROMPT}}"`, `"{{NEGATIVE}}"`, `"{{SEED}}"`, `"{{UPSCALE_MODEL}}"`, `"{{SCALE}}"`. `workflow.rs` duyệt JSON và thay giá trị (seed và scale đổi sang số).
+- Thay giá trị cần điền bằng placeholder dạng chuỗi: `"{{IMAGE}}"`, `"{{MASK}}"`, `"{{PROMPT}}"`, `"{{NEGATIVE}}"`, `"{{SEED}}"`, `"{{UPSCALE_MODEL}}"`. `workflow.rs` duyệt JSON và thay giá trị (seed đổi sang số). Không có `{{SCALE}}`: mức phóng do model quyết định.
 - Xóa vật thể (LaMa): cần node pack `comfyui-inpaint-nodes` (GPL-3.0) và file `big-lama.pt` trong `models/inpaint`. Luồng: `LoadImage` + `LoadImageMask` (channel red) → `Load Inpaint Model` → `Inpaint (using Model)` → `SaveImage`. Không có `{{PROMPT}}`, `{{SEED}}`.
 - Vẽ thêm (SD 1.5): `LoadImage` + `LoadImageMask` → checkpoint SD 1.5 inpaint → `VAEEncodeForInpaint` → `KSampler` → `VAEDecode` → `SaveImage`. Giữ ảnh gửi đi ở cạnh dài khoảng 768 px (crop quanh vùng chọn ở bước 1 giúp việc này).
-- Upscale: `LoadImage → UpscaleModelLoader → ImageUpscaleWithModel → (ImageScaleBy khi 2x) → SaveImage`.
+- Upscale: `LoadImage` + `UpscaleModelLoader` → `ImageUpscaleWithModel` → `PreviewImage`.
 - Test bắt buộc: mọi placeholder đều được thay, không còn `{{` trong JSON gửi đi.
 
 ## 6. Cấu hình
@@ -201,7 +201,7 @@ Giữ phần sửa code gốc nhỏ nhất có thể để merge upstream ít xu
 
 - Mọi lỗi trả `Err` có thông điệp dễ hiểu cho agent, không `panic` (quy tắc repo):
   - ComfyUI không chạy → "Không kết nối được ComfyUI ở http://127.0.0.1:8188. Hãy mở Comfy Desktop."
-  - Thiếu vùng chọn, vượt `maxSide`, timeout, workflow thiếu placeholder, model ONNX không có.
+  - Thiếu vùng chọn, vượt giới hạn megapixel, timeout, workflow thiếu placeholder, model ONNX không có.
 - Không dùng `unsafe` (workspace đặt `unsafe_code = "forbid"`).
 - `run` đồng bộ: trong app desktop, một lần inpaint 5–30 giây sẽ chặn luồng gọi. Bản đầu chấp nhận (chủ yếu dùng qua MCP). Xem mục 12.
 
@@ -213,7 +213,7 @@ Giữ phần sửa code gốc nhỏ nhất có thể để merge upstream ít xu
 | Luồng ComfyClient | `crates/ai` | Server HTTP giả trên 127.0.0.1 (trả prompt_id, history, ảnh PNG cố định) |
 | Tiền xử lý điểm | `crates/ai` | Ảnh 1×1, 4000×3000; kích thước tensor đúng 1×3×224×224 |
 | Generative fill ghép đúng chỗ | `crates/engine-ai` | Session test, mock client trả ảnh màu đỏ, kiểm tra chỉ vùng mask đổi màu, có đúng N layer, undo một lần là sạch |
-| Upscale tạo tài liệu mới | `crates/engine-ai` | Kích thước = gốc × scale; vượt `maxSide` bị từ chối |
+| Upscale tạo tài liệu mới | `crates/engine-ai` | Kích thước = gốc × scale; vượt giới hạn megapixel bị từ chối |
 | Lệnh có trong registry | `crates/engine` | `photocraft_engine::find("ai.generativeFill").is_some()` |
 
 Lệnh kiểm tra theo `AGENTS.md`:
