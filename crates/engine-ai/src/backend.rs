@@ -14,6 +14,9 @@ static SETTINGS: RwLock<Option<Settings>> = RwLock::new(None);
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Settings {
     pub max_work_side: u32,
+    pub inpaint_checkpoint: String,
+    pub inpaint_negative: String,
+    pub inpaint_work_side: u32,
     pub upscale_model_2x: String,
     pub upscale_model_4x: String,
     pub upscale_max_megapixels_2x: f64,
@@ -24,6 +27,9 @@ impl Settings {
     fn of(c: &ComfyConfig) -> Self {
         Self {
             max_work_side: c.max_work_side,
+            inpaint_checkpoint: c.inpaint_checkpoint.clone(),
+            inpaint_negative: c.inpaint_negative.clone(),
+            inpaint_work_side: c.inpaint_work_side,
             upscale_model_2x: c.upscale_model_2x.clone(),
             upscale_model_4x: c.upscale_model_4x.clone(),
             upscale_max_megapixels_2x: c.upscale_max_megapixels_2x,

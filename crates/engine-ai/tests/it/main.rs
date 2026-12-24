@@ -290,7 +290,7 @@ fn refuses_without_a_selection_a_locked_layer_a_locked_group_and_another_engine(
     assert!(err.contains("selection"), "{err}");
 
     select_hole_with_soft_edge(&mut s);
-    let err = s.execute("ai.generativeFill", json!({"engine": "diffusion"})).expect_err("engine").to_string();
+    let err = s.execute("ai.generativeFill", json!({"engine": "other"})).expect_err("engine").to_string();
     assert!(err.contains("lama"), "{err}");
 
     s.edit("Lock", |doc, _| {
