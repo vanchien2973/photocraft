@@ -29,7 +29,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
         "Generative Fill…",
         ["Edit"],
         None,
-        r#"{"engine":"auto|lama|diffusion"="auto","prompt":string="","negative":string?,"seed":int?,"variants":1..4=1,"expand":0..4096=16}"#,
+        r#"{"prompt":string="" (what to draw into the selection; English gives better results. Without a prompt the selection is only removed and filled from its surroundings, by LaMa),"engine":"auto|lama|diffusion"="auto" (auto: diffusion with a prompt, lama without; lama takes no prompt),"negative":string? (what to keep out of the picture; default: inpaint_negative in ai.toml),"seed":int? (default: random; the same seed repeats a result),"variants":1..4=1 (diffusion only: that many results, with seed, seed + 1, …),"expand":0..4096=16 (px of surroundings sent beyond the usual 64; the filled part stays the selection)} → {"layers":[{"id","seed"?}],"picked":id,"engine"} (needs a selection and an active pixel layer; a background job. Each diffusion variant takes about 35 s on an Intel integrated GPU. One result is a new layer above the active one; several are a group "Generative Fill" with only the first shown. One undo removes them all)"#,
         enabled,
         run
     )]
