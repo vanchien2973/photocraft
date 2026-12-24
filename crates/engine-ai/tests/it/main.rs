@@ -1,5 +1,6 @@
 //! `ai.generativeFill` and `ai.upscale` against a fake backend.
 
+mod diffusion;
 mod upscale;
 
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -31,6 +32,10 @@ enum Behaviour {
     Nearest(u32),
     /// Report that the call started, wait to be cancelled, report that it saw it.
     UntilCancelled(Sender<&'static str>),
+    /// `inpaint`: answer the first call, and treat the second as [`Behaviour::UntilCancelled`].
+    SecondUntilCancelled(Sender<&'static str>),
+    /// `inpaint`: the picture with a red square at the centre of the mask.
+    CentreSquare,
 }
 
 /// What the backend was sent: RGB bytes and the grayscale mask.
@@ -46,11 +51,13 @@ struct Fake {
     received: Mutex<Vec<Received>>,
     /// The model of each `upscale` call.
     models: Mutex<Vec<String>>,
+    /// What each `inpaint` call asked for.
+    inpaints: Mutex<Vec<InpaintParams>>,
 }
 
 impl Fake {
     fn new(behaviour: Behaviour) -> Arc<Self> {
-        Arc::new(Fake { behaviour: Mutex::new(behaviour), received: Mutex::new(Vec::new()), models: Mutex::new(Vec::new()) })
+        Arc::new(Fake { behaviour: Mutex::new(behaviour), received: Mutex::new(Vec::new()), models: Mutex::new(Vec::new()), inpaints: Mutex::new(Vec::new()) })
     }
 }
 
@@ -84,12 +91,25 @@ impl AiBackend for Fake {
             Behaviour::Echo => Ok(image.to_vec()),
             Behaviour::Fail => Err(AiError::Failed("the model ran out of memory".into())),
             Behaviour::UntilCancelled(tx) => wait_for_cancel(tx, cancel),
-            Behaviour::Red => Err(AiError::Failed("this fake does not upscale".into())),
+            Behaviour::Red | Behaviour::SecondUntilCancelled(_) | Behaviour::CentreSquare => Err(AiError::Failed("this fake does not upscale".into())),
         }
     }
 
-    fn inpaint(&self, _: &[u8], _: &[u8], _: &InpaintParams, _: &dyn Fn() -> bool) -> Result<Vec<u8>, AiError> {
-        Err(AiError::Failed("this fake does not inpaint".into()))
+    fn inpaint(&self, image: &[u8], mask: &[u8], params: &InpaintParams, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>, AiError> {
+        let (width, height, rgb) = decode(image)?;
+        let (_, _, mask) = decode(mask)?;
+        self.received.lock().unwrap_or_else(PoisonError::into_inner).push(Received { width, height, rgb: rgb.clone(), mask: mask.clone() });
+        let calls = {
+            let mut inpaints = self.inpaints.lock().unwrap_or_else(PoisonError::into_inner);
+            inpaints.push(params.clone());
+            inpaints.len()
+        };
+        match &*self.behaviour.lock().unwrap_or_else(PoisonError::into_inner) {
+            Behaviour::SecondUntilCancelled(tx) if calls == 2 => wait_for_cancel(tx, cancel),
+            Behaviour::Red | Behaviour::SecondUntilCancelled(_) => Ok(red_png(width, height)),
+            Behaviour::CentreSquare => Ok(centre_square_png(width, height, rgb, &mask)),
+            _ => Err(AiError::Failed("this fake does not inpaint".into())),
+        }
     }
 
     fn remove_object(&self, image: &[u8], mask: &[u8], cancel: &dyn Fn() -> bool) -> Result<Vec<u8>, AiError> {
@@ -101,7 +121,7 @@ impl AiBackend for Fake {
             Behaviour::Echo => Ok(image.to_vec()),
             Behaviour::Fail => Err(AiError::Failed("the model ran out of memory".into())),
             Behaviour::UntilCancelled(tx) => wait_for_cancel(tx, cancel),
-            Behaviour::Nearest(_) => Err(AiError::Failed("this fake does not remove objects".into())),
+            Behaviour::Nearest(_) | Behaviour::SecondUntilCancelled(_) | Behaviour::CentreSquare => Err(AiError::Failed("this fake does not remove objects".into())),
         }
     }
 }
@@ -121,6 +141,34 @@ fn nearest_png(w: u32, h: u32, rgb: &[u8], k: u32) -> Vec<u8> {
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.write_header().and_then(|mut writer| writer.write_image_data(&data)).expect("png");
+    out
+}
+
+/// `rgb` with a red square a quarter as wide as the marked part of `mask`, at that part's centre.
+fn centre_square_png(w: u32, h: u32, mut rgb: Vec<u8>, mask: &[u8]) -> Vec<u8> {
+    let columns = w as usize;
+    let marked: Vec<(usize, usize)> = mask.iter().enumerate().filter(|(_, v)| **v == 255).map(|(i, _)| (i % columns, i / columns)).collect();
+    let span = |axis: fn(&(usize, usize)) -> usize| {
+        let ends = marked.iter().map(axis);
+        (ends.clone().min().expect("marked"), ends.max().expect("marked") + 1)
+    };
+    let ((x0, x1), (y0, y1)) = (span(|p| p.0), span(|p| p.1));
+    let half = (x1 - x0) / 8;
+    let (cx, cy) = ((x0 + x1) / 2, (y0 + y1) / 2);
+    for y in cy - half..cy + half {
+        for x in cx - half..cx + half {
+            rgb[(y * columns + x) * 3..][..3].copy_from_slice(&[255, 0, 0]);
+        }
+    }
+    rgb_png(w, h, &rgb)
+}
+
+fn rgb_png(w: u32, h: u32, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, w, h);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header().and_then(|mut writer| writer.write_image_data(data)).expect("png");
     out
 }
 
