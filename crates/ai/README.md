@@ -74,24 +74,26 @@ Quy ước có sẵn: `CommandSpec { id, label, menu, shortcut, params, enabled,
 ### `ai.generativeFill`
 
 - Menu: `["Edit"]`, nhãn `Generative Fill…`
-- `enabled`: có document, layer hiện tại có pixel, **có vùng chọn**
+- `enabled`: có document, layer hiện tại là layer pixel không bị khóa, **có vùng chọn**
 - `params`:
   ```text
-  {"prompt":string="" (rỗng = xóa và lấp theo bối cảnh),
+  {"prompt":string="" (nội dung vẽ vào vùng chọn, tiếng Anh cho kết quả tốt hơn; rỗng = chỉ xóa và lấp theo bối cảnh),
    "engine":"auto|lama|diffusion"="auto" (auto: prompt rỗng → LaMa, có prompt → SD 1.5),
-   "negative":string="",
-   "variants":int=1 (1–4),
-   "seed":int? (bỏ trống = ngẫu nhiên),
-   "expand":px=16 (nới mask để hòa trộn),
-   "autoPick":bool=true (cần ai.scoreImage; chọn bản điểm cao nhất)}
-   → {"layers":[{"id","seed","score"?}], "picked": id}
+   "negative":string? (mặc định: inpaint_negative trong ai.toml),
+   "seed":int? (bỏ trống = ngẫu nhiên; biến thể thứ i dùng seed + i),
+   "variants":1..4=1 (chỉ diffusion),
+   "expand":0..4096=16 (số px bối cảnh gửi thêm ngoài 64 px có sẵn; vùng được vẽ vẫn đúng bằng vùng chọn)}
+   → {"layers":[{"id","seed"?}], "picked": id, "engine"}
   ```
+- `engine = lama` không nhận `prompt` và không nhận `variants > 1` (LaMa luôn cho cùng một kết quả): báo lỗi thay vì bỏ qua. Kết quả LaMa không có `seed`.
 - Các bước:
-  1. Lấy vùng bao (bounds) của selection, nới thêm `expand` + 64px bối cảnh, cắt ảnh ở vùng đó (đỡ tốn VRAM so với gửi cả ảnh).
-  2. Xuất crop thành PNG RGB và mask thành PNG grayscale (trắng = vẽ lại).
-  3. `ComfyClient::inpaint(...)` cho từng seed. LaMa cho kết quả xác định (không theo seed), nên với `engine = lama` luôn chỉ tạo 1 biến thể.
-  4. Ghép từng kết quả về đúng vị trí, chỉ trong mask (alpha theo mask đã làm mềm), tạo layer mới tên `Generative Fill #n`. Nếu `variants > 1`: gom vào group `Generative Fill`, ẩn tất cả trừ bản được chọn.
-  5. Một bước lịch sử (undo một lần là mất hết các biến thể).
+  1. Lấy vùng bao của selection, nới thêm `expand` + 64 px bối cảnh, cắt ảnh ở vùng đó.
+  2. Đổi cỡ. LaMa: chỉ thu nhỏ khi cạnh dài vượt `max_work_side`. Diffusion: cạnh dài luôn bằng `inpaint_work_side` (vùng nhỏ được phóng lên), hai cạnh làm tròn về bội số của 8. Khi thu nhỏ, ảnh lấy trung bình ô, mask lấy giá trị lớn nhất để không mất nét mảnh.
+  3. Gửi PNG RGB và mask trắng đen (chọn từ 50% trở lên = vẽ lại). Các biến thể chạy lần lượt trong cùng một job; hủy giữa chừng thì tài liệu không đổi, nhưng ComfyUI vẫn chạy nốt việc đang làm.
+  4. Đưa kết quả về cỡ gốc và chỉ giữ phần trong vùng chọn, độ trong suốt theo độ mềm của vùng chọn. Bước này bắt buộc: SD 1.5 làm đổi tông cả phần ngoài mask.
+  5. Một kết quả: một layer mới phía trên layer hiện tại. Nhiều kết quả: group `Generative Fill` gồm `Fill #1 (seed N)`…, chỉ layer đầu hiện. Tất cả là một bước lịch sử.
+- Thời gian đo trên máy này (SD 1.5, 20 bước): khoảng 35 giây mỗi biến thể ở 512 px, 100–120 giây ở 768 px; lượt đầu sau khi mở ComfyUI lâu hơn khoảng 35 giây.
+- Chưa có: `autoPick` (cần `ai.scoreImage`). `picked` luôn là biến thể đầu.
 
 ### `ai.upscale`
 
@@ -132,7 +134,7 @@ impl ComfyClient {
     fn queue(&self, workflow: &Value) -> Result<String, AiError>;     // POST /prompt {"prompt", "client_id"} → prompt_id
     fn wait(&self, prompt_id: &str) -> Result<Vec<ImageRef>, AiError>; // poll GET /history/{id} mỗi 500 ms tới timeout
     fn download(&self, r: &ImageRef) -> Result<Vec<u8>, AiError>;     // GET /view?filename&subfolder&type
-    pub fn inpaint(&self, img: &[u8], mask: &[u8], p: &InpaintParams) -> Result<Vec<u8>, AiError>;
+    fn inpaint(&self, image_png: &[u8], mask_png: &[u8], params: &InpaintParams, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>, AiError>; // AiBackend
     fn upscale(&self, image_png: &[u8], model: &str, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>, AiError>; // AiBackend
 }
 ```
@@ -140,9 +142,9 @@ impl ComfyClient {
 ### Workflow mẫu
 
 - Dựng trong ComfyUI, bấm **Export (API)**, lưu vào `workflows/`.
-- Thay giá trị cần điền bằng placeholder dạng chuỗi: `"{{IMAGE}}"`, `"{{MASK}}"`, `"{{PROMPT}}"`, `"{{NEGATIVE}}"`, `"{{SEED}}"`, `"{{UPSCALE_MODEL}}"`. `workflow.rs` duyệt JSON và thay giá trị (seed đổi sang số). Không có `{{SCALE}}`: mức phóng do model quyết định.
+- Thay giá trị cần điền bằng placeholder dạng chuỗi: `"{{IMAGE}}"`, `"{{MASK}}"`, `"{{PROMPT}}"`, `"{{NEGATIVE}}"`, `"{{SEED}}"`, `"{{CHECKPOINT}}"`, `"{{UPSCALE_MODEL}}"`. `workflow.rs` duyệt JSON và thay giá trị (seed đổi sang số). Không có `{{SCALE}}`: mức phóng do model quyết định.
 - Xóa vật thể (LaMa): cần node pack `comfyui-inpaint-nodes` (GPL-3.0) và file `big-lama.pt` trong `models/inpaint`. Luồng: `LoadImage` + `LoadImageMask` (channel red) → `Load Inpaint Model` → `Inpaint (using Model)` → `SaveImage`. Không có `{{PROMPT}}`, `{{SEED}}`.
-- Vẽ thêm (SD 1.5): `LoadImage` + `LoadImageMask` → checkpoint SD 1.5 inpaint → `VAEEncodeForInpaint` → `KSampler` → `VAEDecode` → `SaveImage`. Giữ ảnh gửi đi ở cạnh dài khoảng 768 px (crop quanh vùng chọn ở bước 1 giúp việc này).
+- Vẽ thêm (SD 1.5): `LoadImage` + `LoadImageMask` → checkpoint SD 1.5 inpaint → `VAEEncodeForInpaint` → `KSampler` (denoise 1.0) → `VAEDecode` → `PreviewImage`. Ảnh gửi đi có cạnh dài `inpaint_work_side` (512 px).
 - Upscale: `LoadImage` + `UpscaleModelLoader` → `ImageUpscaleWithModel` → `PreviewImage`.
 - Test bắt buộc: mọi placeholder đều được thay, không còn `{{` trong JSON gửi đi.
 
@@ -158,8 +160,13 @@ timeout_secs = 300                   # GPU tích hợp chậm
 # Bỏ trống = dùng workflow nhúng sẵn. Đường dẫn tương đối tính theo thư mục chứa ai.toml.
 # remove_workflow = "workflows/remove_lama_api.json"
 # upscale_workflow = "workflows/upscale_api.json"
-# inpaint_workflow = "workflows/inpaint_sd15_api.json"   # chưa có workflow nhúng
-max_work_side = 768                  # cạnh dài tối đa ảnh gửi đi (ai.generativeFill)
+# inpaint_workflow = "workflows/inpaint_sd15_api.json"
+max_work_side = 768                  # cạnh dài tối đa ảnh gửi đi khi xóa bằng LaMa
+
+# ai.generativeFill với engine diffusion: checkpoint (tên file trong ComfyUI models/checkpoints)
+inpaint_checkpoint = "sd-v1-5-inpainting.ckpt"
+inpaint_negative = "blurry, lowres, deformed, watermark, text"   # dùng khi lệnh không có "negative"
+inpaint_work_side = 512              # cạnh dài ảnh gửi đi (64–2048); 768 chậm hơn khoảng 3 lần
 
 # ai.upscale: model (tên file trong ComfyUI models/upscale_models), thời gian và giới hạn ảnh đầu vào
 upscale_model_2x = "RealESRGAN_x2plus.pth"
@@ -173,6 +180,8 @@ enabled = true
 model = "C:/AI/models/aesthetic/aesthetic_clip_l14.onnx"
 device = "directml"                  # "directml" (GPU Intel qua DirectX 12) | "cpu" | "cuda" (máy NVIDIA)
 ```
+
+Mỗi biến thể diffusion có thời hạn `timeout_secs` riêng. Trên GPU Intel phải chạy ComfyUI với `--lowvram`: không có cờ này, bước mã hóa prompt làm GPU báo lỗi và ComfyUI ngừng xử lý cho tới khi khởi động lại.
 
 Mặc định chỉ chấp nhận endpoint `127.0.0.1` / `localhost` để giữ local-first và tránh gửi ảnh ra ngoài do cấu hình nhầm. Muốn dùng GPU thuê thì phải bật `allow_remote = true` một cách có chủ ý, và khi đó lệnh trả về thêm cảnh báo `"remote": true`.
 
